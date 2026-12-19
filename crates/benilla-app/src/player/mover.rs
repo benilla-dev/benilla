@@ -127,7 +127,7 @@ pub(super) fn step(
             drop: -mean_vy * dt,
         };
         let horiz = nudge.unwrap_or(player.horiz_vel);
-        if !super::edge::may_resolve(world, player.pos, horiz * dt, sweep) {
+        if !super::edge::may_resolve(world, player.pos, horiz * dt, sweep, player.collision_body) {
             if nudge.is_some() {
                 player.horiz_vel = horiz;
                 player.arc_dirs_set = true;
@@ -285,7 +285,13 @@ pub(super) fn step(
         } else {
             super::edge::Sweep::Walk
         };
-        if !super::edge::may_resolve(world, player.pos, player.horiz_vel * dt, sweep) {
+        if !super::edge::may_resolve(
+            world,
+            player.pos,
+            player.horiz_vel * dt,
+            sweep,
+            player.collision_body,
+        ) {
             player.vel_y = vel_y_cmd;
             if jumped || knocked {
                 // The launch made the body FALLING before the refused substep: its arc starts
