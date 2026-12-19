@@ -1006,6 +1006,7 @@ pub(super) fn control(
             move_flags_now,
             anim_flags,
             landed,
+            jumped && !knocked,
             stand_now,
         );
 
