@@ -108,6 +108,7 @@ impl Plugin for NetPlugin {
             .init_resource::<crate::world_state::WorldStateLane>()
             .add_message::<TeleportMessage>()
             .add_message::<FieldChanged>()
+            .add_message::<ObjectRestated>()
             .add_message::<AuraFieldsChanged>()
             .add_message::<crate::entities::DisplayRebuilt>()
             .init_resource::<crate::item_lane::ItemLane>()
@@ -268,6 +269,16 @@ impl ObjectStore {
             Some(ObjectType::Unit | ObjectType::Player)
         )
     }
+}
+
+/// An object was restated whole, in place: a CREATE for a guid that is already live. The client's
+/// own predictions about it (the self's pending stand state, the AFK mirror, the sheath cache, the
+/// loot latch) are answered by it and must not outrank it; any new self-prediction belongs behind a
+/// reader of this message.
+#[derive(Message, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ObjectRestated {
+    pub entity: Entity,
+    pub guid: u64,
 }
 
 /// One descriptor dword moved on a streamed object, the reference's `CMirrorHandler` edge: an

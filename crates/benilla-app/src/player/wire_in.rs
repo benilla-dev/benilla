@@ -655,6 +655,70 @@ pub(super) fn release_on_session_end(
     }
 }
 
+/// A restate of our own body answers the stand-state prediction (`crate::net::ObjectRestated`).
+///
+/// `StandPending` is the client's commit ahead of an echo: `/kneel`, `/sit` and the idle auto-sit
+/// set it and wait for `UNIT_FIELD_BYTES_1` to come back equal. A whole CREATE of the self is the
+/// server saying what her stand byte is, so the prediction is answered whichever value it carries
+/// and the descriptor becomes the state again.
+pub(super) fn forget_predictions_on_restate(
+    mut restated: MessageReader<crate::net::ObjectRestated>,
+    self_q: Query<(), With<crate::net::SelfPlayer>>,
+    mut stand: ResMut<super::StandPending>,
+) {
+    if restated.read().any(|m| self_q.contains(m.entity)) && stand.0.is_some() {
+        debug!(
+            "player: restated whole -- the pending stand state {:?} is answered",
+            stand.0
+        );
+        stand.0 = None;
+    }
+}
+
+#[cfg(test)]
+mod restate_tests {
+    use super::*;
+    use crate::net::{ObjectRestated, SelfPlayer};
+
+    fn harness() -> App {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .init_resource::<super::super::StandPending>()
+            .add_message::<ObjectRestated>()
+            .add_systems(Update, forget_predictions_on_restate);
+        app
+    }
+
+    /// A restate of our own body answers a pending stand state that no echo follows.
+    #[test]
+    fn a_restate_of_the_self_forgets_the_pending_stand_state() {
+        let mut app = harness();
+        let me = app.world_mut().spawn(SelfPlayer).id();
+        app.world_mut().resource_mut::<super::super::StandPending>().0 = Some(8);
+        app.world_mut()
+            .write_message(ObjectRestated { entity: me, guid: 8 });
+        app.update();
+        assert_eq!(app.world().resource::<super::super::StandPending>().0, None);
+    }
+
+    /// Only our own body: a creature restated beside it leaves our posture untouched.
+    #[test]
+    fn a_restate_of_somebody_else_leaves_it_alone() {
+        let mut app = harness();
+        let other = app.world_mut().spawn_empty().id();
+        app.world_mut().resource_mut::<super::super::StandPending>().0 = Some(8);
+        app.world_mut().write_message(ObjectRestated {
+            entity: other,
+            guid: 11,
+        });
+        app.update();
+        assert_eq!(
+            app.world().resource::<super::super::StandPending>().0,
+            Some(8)
+        );
+    }
+}
+
 #[cfg(test)]
 mod session_end_tests {
     use super::*;

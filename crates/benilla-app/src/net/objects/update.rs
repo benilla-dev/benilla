@@ -338,14 +338,19 @@ fn on_object_create(In(ev): In<SessionEvent>, mut sc: Scene) {
         (Some(e), _) => {
             found_live(&mut sc, e);
             object_create(&mut sc, block, &fields, Landing::Live(e));
-            match sc.stores.get_mut(e) {
+            let moved = match sc.stores.get_mut(e) {
                 Ok(mut store) => write_logged(&mut sc.view_log, guid, &mut store, fields),
                 Err(_) => {
                     sc.view_log.replaced(guid, None);
                     sc.commands.entity(e).insert(ObjectStore(fields));
                     Vec::new()
                 }
-            }
+            };
+            // Queued so the message lands after any `ObjectStore` command inserted above.
+            sc.commands.queue(move |world: &mut World| {
+                world.write_message(crate::net::ObjectRestated { entity: e, guid });
+            });
+            moved
         }
         (
             None,

@@ -1012,6 +1012,20 @@ pub(crate) fn resolve_loot_kneel(
     }
 }
 
+/// A restate of our own body lets go of the loot latch (`crate::net::ObjectRestated`).
+///
+/// The latch is the client's own kneel-at-a-chest, armed by the click ahead of any server word
+/// about the loot; a whole CREATE of the self says what the character is doing.
+fn forget_loot_latch_on_restate(
+    mut restated: MessageReader<crate::net::ObjectRestated>,
+    self_q: Query<(), With<crate::net::SelfPlayer>>,
+    mut latch: ResMut<LootLatch>,
+) {
+    if restated.read().any(|m| self_q.contains(m.entity)) {
+        latch.0 = None;
+    }
+}
+
 impl LootLatch {
     /// Drops the latch only if it still names `guid`.
     pub(crate) fn clear_for(&mut self, guid: u64) {
@@ -1054,7 +1068,8 @@ impl Plugin for UiLootPlugin {
                         .run_if(not(crate::ui_script::ingame_ui_up)),
                     // After the net drain and the selection writers, which arm and drop the
                     // latch; the anim driver orders after this.
-                    resolve_loot_kneel
+                    (forget_loot_latch_on_restate, resolve_loot_kneel)
+                        .chain()
                         .after(benilla_world::schedule::WorldStage::Net)
                         .after(crate::target::TargetUpdate)
                         .after(crate::vm_pass::VmPass::End),

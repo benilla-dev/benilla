@@ -199,6 +199,8 @@ impl Plugin for UiChatPlugin {
             .add_systems(
                 Update,
                 (
+                    // A restate of the self re-seeds the mirror (`crate::net::ObjectRestated`).
+                    away::forget_afk_prediction_on_restate,
                     // First, so a `/afk` typed this frame reads the descriptor's settled state.
                     away::reconcile_afk_mirror,
                     away::movement_clears_afk,

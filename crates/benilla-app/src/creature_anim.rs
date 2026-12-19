@@ -931,6 +931,23 @@ mod driver;
 use driver::{drive_animations, drive_hand_grip};
 pub(crate) use driver::{oneshot_is_live, toggle_model_refuses};
 
+/// A restated unit (`crate::net::ObjectRestated`) forgets its sheath cache, so the driver re-seeds
+/// it from the restated descriptor byte as at first sight; a restate to the byte it last saw would
+/// otherwise never move a stowed weapon back.
+fn reseed_sheath_on_restate(
+    mut restated: MessageReader<crate::net::ObjectRestated>,
+    mut sheaths: Query<&mut CommittedSheath>,
+) {
+    for m in restated.read() {
+        if let Ok(mut sheath) = sheaths.get_mut(m.entity) {
+            sheath.cur = None;
+            sheath.byte = None;
+            sheath.driven = None;
+            sheath.owed_ceremony = None;
+        }
+    }
+}
+
 /// The model event-keyframe scanner.
 mod events;
 use events::fire_anim_events;
@@ -1284,6 +1301,15 @@ impl Plugin for CreatureAnimPlugin {
                     // `VisualSheath` must land before `resolve_equipment` reads it, or a sheath
                     // change double-swaps the weapon placement for a frame.
                     .before(crate::entities::EntityVisualsSet),
+            )
+            // A restated unit re-adopts its descriptor sheath byte before the driver reads it.
+            .add_systems(
+                Update,
+                reseed_sheath_on_restate
+                    .after(WorldStage::Net)
+                    .after(WorldStage::Input)
+                    .after(crate::vm_pass::VmPass::End)
+                    .before(drive_animations),
             )
             // The CharProc 11 freeze, after the driver so this frame's arms are in when it holds
             // the clocks: Ice Block's cast one-shot is armed, then never advances.

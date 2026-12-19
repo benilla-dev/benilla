@@ -441,9 +441,16 @@ impl Plugin for PlayerPlugin {
         )
         // A session end (a `/logout` or a lost session) drops `active`, re-arming the take-control
         // latch for the next login; ungated, as the message lands while the state flips.
+        // An in-place CREATE of our own body answers any in-flight stand prediction before `control`.
         .add_systems(
             Update,
-            wire_in::release_on_session_end.in_set(WorldStage::Input),
+            (
+                wire_in::release_on_session_end,
+                wire_in::forget_predictions_on_restate
+                    .after(wire_in::release_on_session_end)
+                    .before(control),
+            )
+                .in_set(WorldStage::Input),
         )
         // Embodiment, before every reader of the marker.
         .add_systems(

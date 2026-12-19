@@ -157,6 +157,19 @@ pub(crate) fn show_system(chat: &ChatLog, script: &mut benilla_ui::script::UiScr
 #[derive(Resource, Default)]
 pub(crate) struct AfkMirrorMemo(Option<u32>);
 
+/// A restate of our own body (`crate::net::ObjectRestated`) forgets the AFK memo, so the next
+/// reconcile takes its world-enter arm and seeds from the restated flags; a restate to flags the
+/// memo already holds would otherwise leave an idle-raised mirror standing forever.
+pub(crate) fn forget_afk_prediction_on_restate(
+    mut restated: MessageReader<crate::net::ObjectRestated>,
+    self_q: Query<(), With<crate::net::SelfPlayer>>,
+    mut memo: ResMut<AfkMirrorMemo>,
+) {
+    if restated.read().any(|m| self_q.contains(m.entity)) {
+        memo.0 = None;
+    }
+}
+
 /// Reconcile the mirror from our descriptor: the `PLAYER_FLAGS` delta arm (`0x5ee990`) and the
 /// world-enter reseed (`0x4989c0`). The delta arm writes `flags & 2` only when AFK, DND or GM
 /// moved (`0x5ee9ba test al,0xe`); writing on any delta would let an unrelated bit, such as
