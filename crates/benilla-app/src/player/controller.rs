@@ -1005,6 +1005,7 @@ pub(super) fn control(
             swim_pitch,
             move_flags_now,
             anim_flags,
+            crate::net::current_speed(&speeds, anim_flags & !move_flags::SWIMMING),
             landed,
             jumped && !knocked,
             stand_now,
