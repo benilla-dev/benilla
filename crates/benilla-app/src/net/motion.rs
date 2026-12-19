@@ -30,11 +30,11 @@ pub(super) use remote::{drain_pending_moves, extrapolate_remote_units};
 pub(crate) use remote::{FallHeight, MoveTick, RemoteMotion};
 pub(crate) use spline::grounded_y;
 pub(super) use spline::{
-    create_spline, far_stop, ground_clamp_creatures, mark_swimming_creatures, monster_move_spline,
-    ridden_create_path, sample_splines, snap_from_three_yards, trace_create_spline,
-    trace_move_snap,
+    airborne_after_move, airborne_from_create, create_spline, far_stop, ground_clamp_creatures,
+    mark_swimming_creatures, monster_move_spline, ridden_create_path, sample_splines,
+    snap_from_three_yards, trace_create_spline, trace_move_snap,
 };
-pub(crate) use spline::{CreatureSwimming, HeldSpline, Spline, SplineStopped};
+pub(crate) use spline::{CreatureSwimming, FlyingHold, HeldSpline, Spline, SplineStopped};
 
 /// The Bevy rotation of a wire yaw (radians about WoW +Z): a Bevy +Y yaw with no 180° offset,
 /// unlike doodad and WMO placement.

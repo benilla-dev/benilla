@@ -60,6 +60,44 @@ pub(crate) struct SplineStopped(pub(crate) u32);
 #[derive(Component, Debug, Clone, Copy)]
 pub(crate) struct HeldSpline;
 
+/// A unit the client holds in the air: its last server move was a Flying spline, or its create
+/// block carried the hover bits. The reference keeps one spline struct per mover (`[CMovement+0xa4]`)
+/// and does not free it at the path's end: the end sets only the reached bit `0x1` (`0x7c54f7`), so
+/// the Flying bit `0x200` stays readable and the hover idle (`0x5fd88d`) keeps choosing Hover 193
+/// until the struct is stopped (a stop's `0x7c6c00` sets `0x4`), freed (`0x7c6310`), or overwritten
+/// by the next install (`0x7c6a63`). No packet follows a hold, so [`sample_splines`] dropping the
+/// finished [`Spline`] must not end it; [`airborne_after_move`] and [`airborne_from_create`] do.
+#[derive(Component)]
+pub(crate) struct FlyingHold;
+
+/// What one `SMSG_MONSTER_MOVE` does to the [`FlyingHold`]: `Some(true)` installs a Flying spline
+/// (`0x7c6a50` writes the packet's flags into the struct, `0x200` included), `Some(false)` is a
+/// path that moves without it or a stop (`0x7c6c00`), and `None` leaves the hold alone. A
+/// zero-duration or one-point packet, the facing-only move, installs no path, so a held unit stays
+/// held.
+pub(in crate::net) fn airborne_after_move(
+    flying: bool,
+    stop: bool,
+    duration_ms: u32,
+    path_len: usize,
+) -> Option<bool> {
+    if stop {
+        Some(false)
+    } else if duration_ms == 0 || path_len < 2 {
+        None
+    } else {
+        Some(flying)
+    }
+}
+
+/// Whether a create block puts a unit in the air: it rides a Flying spline, or its flag word holds
+/// a bit the hover idle tests (`0x5fd88d`: [`move_flags::HOVER`] and [`move_flags::FIXED_Z`]). A
+/// block without either clears the hold: the block is a fresh snapshot of the mover.
+pub(in crate::net) fn airborne_from_create(spline_flying: bool, mover_flags: u32) -> bool {
+    use crate::creature_anim::move_flags;
+    spline_flying || mover_flags & (move_flags::HOVER | move_flags::FIXED_Z) != 0
+}
+
 impl Spline {
     /// Average speed in yd/s (path length over duration); [`crate::creature_anim`] picks Walk or
     /// Run from it.

@@ -31,6 +31,9 @@ pub(super) const STEALTH_WALK: u16 = 119;
 /// StealthStand (120), from the chain's last resolver `0x5fd830`, so every other one outranks it.
 pub(super) const STEALTH_STAND: u16 = 120;
 
+/// Hover (193), the hover idle `0x5fd830` ends on; `AnimationData` carries no fallback for it.
+pub(super) const HOVER_IDLE: u16 = 193;
+
 /// Mount (91), the rider's seat whatever the unit does: the client arms it outside the selector
 /// (`0x607a00`, `0x5fe2f0`); benilla pins the gait slot, and the locomotion plays on the mount.
 pub(super) const MOUNT: u16 = 91;
@@ -198,6 +201,9 @@ pub(crate) struct MovementState {
     /// On a flying server spline (a taxi): the selector plays Fly 135 on its Flying bit 0x200
     /// (`0x5fd19c`); [`unify`] stamps it from the live [`Spline`].
     pub(crate) flying: bool,
+    /// The unit holds in the air with no spline running ([`crate::net::FlyingHold`]): the hover
+    /// idle's spline leg (`0x5fd877`-`0x5fd884`). The driver stamps it beside `stealthed`.
+    pub(crate) hover_hold: bool,
 }
 
 /// A bracketed animation state: an enter one-shot, a loop, an exit one-shot.
@@ -340,13 +346,20 @@ pub(super) fn base_candidates(
 }
 
 /// The idle fallback (`0x5fd830`), the chain's last resolver: the swim idle on `SWIMMING`
-/// (`0x5fd83c`, `[9e8] & 0x200000`), else the prowl idle, else Stand. The hover idle (193,
-/// `0x5fd88d`) is not modelled.
+/// (`0x5fd83c`, `[9e8] & 0x200000`), else the prowl idle (`0x5fd855`), else the hover idle
+/// (`0x5fd88d`, Hover 193), else Stand. The hover idle is chosen when the mover's spline struct
+/// holds Flying `0x200` with its stopped bit `0x4` clear (`0x5fd877`-`0x5fd884`, the struct outlives
+/// the path: [`crate::net::FlyingHold`]), or its flags hold [`move_flags::HOVER`] or
+/// [`move_flags::FIXED_Z`] (`0x5fd88d`); the locomotion resolver's Fly 135 (`0x5fd19c`) outranks it
+/// while a path runs. A model without 193 takes `AnimationData`'s fallback for the row, none, so
+/// Stand.
 fn idle_fallback(state: &MovementState) -> &'static [u16] {
     if state.flags & move_flags::SWIMMING != 0 {
         &[41, 0]
     } else if state.stealthed {
         &[STEALTH_STAND, STAND]
+    } else if state.hover_hold || state.flags & (move_flags::HOVER | move_flags::FIXED_Z) != 0 {
+        &[HOVER_IDLE, STAND]
     } else {
         &[STAND]
     }

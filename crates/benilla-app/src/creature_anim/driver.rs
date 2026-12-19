@@ -272,6 +272,8 @@ pub(super) fn drive_animations(
             Has<SelfPlayer>,
             Option<&crate::entities::mount::MountBody>,
             Has<crate::net::CreatureSwimming>,
+            // Held in the air with no path running: the hover idle (`select::idle_fallback`).
+            Has<crate::net::FlyingHold>,
             // The in-hand arrow is latched (the `$BWP`..`$BWR` window).
             Has<NockLatch>,
             // `OBJECT_FIELD_SCALE_X` on the transform; the locomotion rate divides by it.
@@ -296,6 +298,7 @@ pub(super) fn drive_animations(
         Option<&UnitSpeeds>,
         Option<&FacingStep>,
         Has<crate::net::CreatureSwimming>,
+        Has<crate::net::FlyingHold>,
         Option<&crate::net::UnitMoveModes>,
         // The rider's scale: the mount renders at the rider's scale times its own (`0x613ef0`).
         &Transform,
@@ -480,6 +483,7 @@ pub(super) fn drive_animations(
             is_self,
             mount_body,
             creature_swimming,
+            flying_hold,
             nock_latched,
             transform,
             move_modes,
@@ -500,6 +504,7 @@ pub(super) fn drive_animations(
             speeds,
             facing_step,
             creature_swimming,
+            flying_hold,
             move_modes,
             host_scale,
             ridden_by_self,
@@ -507,11 +512,11 @@ pub(super) fn drive_animations(
             clamped,
         ) = match mount_body {
             Some(mb) => match mount_hosts.get(mb.host) {
-                Ok((s, r, m, sp, f, sw, md, t, host_self, pins, c)) => {
-                    (s, r, m, sp, f, sw, md, t.scale.x, host_self, pins, c)
+                Ok((s, r, m, sp, f, sw, fh, md, t, host_self, pins, c)) => {
+                    (s, r, m, sp, f, sw, fh, md, t.scale.x, host_self, pins, c)
                 }
                 Err(_) => (
-                    None, None, None, None, None, false, None, 1.0, false, None, None,
+                    None, None, None, None, None, false, false, None, 1.0, false, None, None,
                 ),
             },
             None => (
@@ -521,6 +526,7 @@ pub(super) fn drive_animations(
                 speeds,
                 facing_step,
                 creature_swimming,
+                flying_hold,
                 move_modes,
                 1.0,
                 false,
@@ -571,6 +577,7 @@ pub(super) fn drive_animations(
         // The creep vis flag off the unit's own descriptor (`[[unit+0x110]+0x213] & 2`), never
         // predicted: the crouch lands with the server's aura.
         mv.stealthed = store.is_some_and(|s| s.0.unit_is_stealthed());
+        mv.hover_hold = flying_hold;
         let moving = mv.flags & move_flags::ANY_MOVE != 0;
         // An arc's launch vertical speed splits a jump (the JumpStart/Jump bracket; jump
         // `0x60e480`, land `0x602c60`) from a step-off fall, which has no bracket and keeps the

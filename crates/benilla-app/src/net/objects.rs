@@ -18,14 +18,15 @@ use benilla_world::model_fade::DespawnFade;
 use benilla_world::vis_chain::VisChainOnly;
 
 use super::motion::{
-    catch_up, create_spline, far_stop, gameobject_rotation, monster_move_spline, pose_transform,
-    resolve_facing, ridden_create_path, set_raw_facing, smoothed, snap_from_three_yards,
-    trace_create_spline, trace_move_snap, wire_yaw, write_pose, HeldSpline, MoverWorld,
-    SplineStopped, ROOT_APPLY_WIPE,
+    airborne_after_move, airborne_from_create, catch_up, create_spline, far_stop,
+    gameobject_rotation, monster_move_spline, pose_transform, resolve_facing, ridden_create_path,
+    set_raw_facing, smoothed, snap_from_three_yards, trace_create_spline, trace_move_snap,
+    wire_yaw, write_pose, HeldSpline, MoverWorld, SplineStopped, ROOT_APPLY_WIPE,
 };
 use super::{
-    ActiveMover, FieldChanged, Guid, GuidIndex, NetCommands, NetEntity, NetHandlerApp, ObjectStore,
-    RemoteMotion, SelfGuid, SelfPlayer, SpeedChangeMessage, Spline, UnitMoveModes, UnitSpeeds,
+    ActiveMover, FieldChanged, FlyingHold, Guid, GuidIndex, NetCommands, NetEntity, NetHandlerApp,
+    ObjectStore, RemoteMotion, SelfGuid, SelfPlayer, SpeedChangeMessage, Spline, UnitMoveModes,
+    UnitSpeeds,
 };
 
 mod arrival;
@@ -1013,6 +1014,12 @@ fn object_create(
     // The walk this unit is already on, joined at the server's progress. Traced first, so a
     // `WOW_CREATE_SPLINE=off` run still records what the wire offered.
     trace_create_spline(guid, spline.as_ref());
+    // Whether the block holds the unit in the air: a Flying spline, even one already finished
+    // (`create_spline` drops it), or the hover bits of its flag word ([`FlyingHold`]).
+    let hover_hold = airborne_from_create(
+        spline.as_ref().is_some_and(|s| s.flying),
+        mover.as_ref().map_or(0, |m| m.flags),
+    );
     let carries_path = spline.is_some();
     // A path already ridden ends on the unit off the deck: at its last point from 3 yd, facing
     // its end ([`ridden_create_path`]); a target not found leaves the leg's heading (`0x61a8b7`).
@@ -1114,6 +1121,11 @@ fn object_create(
                 commands.entity(e).insert(HeldSpline);
             } else {
                 commands.entity(e).remove::<HeldSpline>();
+            }
+            if hover_hold {
+                commands.entity(e).insert(FlyingHold);
+            } else {
+                commands.entity(e).remove::<FlyingHold>();
             }
             // A re-create is a fresh snapshot: refresh identity and a unit's pose, and the mover
             // state from the block, its chain going on.
@@ -1223,6 +1235,9 @@ fn object_create(
             }
             if held {
                 entity.insert(HeldSpline);
+            }
+            if hover_hold {
+                entity.insert(FlyingHold);
             }
             if let Some(motion) = motion {
                 entity.insert(motion);
@@ -1436,6 +1451,7 @@ fn unit_move(
             .entity(e)
             .remove::<Spline>()
             .remove::<HeldSpline>()
+            .remove::<FlyingHold>()
             .remove::<super::motion::spline::GroundClamped>()
             // A block's fall start not yet taken: the relay's status replaces it and starts none.
             .remove::<super::motion::spline::FromBlock>()
@@ -1622,6 +1638,7 @@ fn monster_move(
         // A rooted unit takes no path: `0x6187a0`, the only route into the spline installer
         // `0x7c6a50`, returns on ROOT (`0x6187c2`). Only the path is refused: the un-nock tail runs
         // on every path (`0x6020ef`), and the rest for a rooted unit is untraced.
+        let path_len = path.len();
         let spline = if rooted {
             None
         } else {
@@ -1728,6 +1745,17 @@ fn monster_move(
         );
         if rooted {
             return;
+        }
+        // The hold outlives the path it came from: the spline is dropped when its path ends, and
+        // no packet follows ([`FlyingHold`]).
+        match airborne_after_move(flying, stop, duration_ms, path_len) {
+            Some(true) => {
+                commands.entity(e).insert(FlyingHold);
+            }
+            Some(false) => {
+                commands.entity(e).remove::<FlyingHold>();
+            }
+            None => {}
         }
         // The path rides on the mover state, which it outranks while it lives (the anim
         // selector's `unify`) and stops where it ends.
@@ -3891,6 +3919,214 @@ mod tests {
             );
             let got = yaw(&w, e);
             assert!((got - std::f32::consts::FRAC_PI_2).abs() < 1e-5, "{got}");
+        }
+    }
+
+    /// The hover hold ([`FlyingHold`]): a Flying path installs it, the path's end leaves it, and
+    /// only a stop, a path that moves without Flying, or a create block that lacks it ends it.
+    mod flying_hold {
+        use super::*;
+        use bevy::ecs::system::RunSystemOnce;
+        use std::time::{Duration, Instant};
+
+        const MOB: u64 = 0x0000_0000_0000_00F1;
+        const LEG: [[f32; 3]; 2] = [[0.0, 0.0, 30.0], [30.0, 0.0, 30.0]];
+
+        fn world_with_unit() -> (World, Entity) {
+            let mut w = World::new();
+            let e = w
+                .spawn((
+                    Transform::default(),
+                    NetEntity {
+                        kind: EntityKind::Unit,
+                        display_id: None,
+                        scale: 1.0,
+                    },
+                ))
+                .id();
+            let mut index = GuidIndex::default();
+            index.0.insert(MOB, e);
+            w.insert_resource(index);
+            w.insert_resource(Time::<()>::default());
+            (w, e)
+        }
+
+        /// One `SMSG_MONSTER_MOVE` for the unit; a stop and a facing carry no duration.
+        fn monster(
+            w: &mut World,
+            path: &[[f32; 3]],
+            stop: bool,
+            duration_ms: u32,
+            flying: bool,
+            rooted: bool,
+        ) {
+            let path = path.to_vec();
+            w.run_system_once(
+                move |mut commands: Commands,
+                      index: Res<GuidIndex>,
+                      mut transforms: Query<&mut Transform>,
+                      mut riders: Query<&mut crate::transport::TransportRider>,
+                      mut remote: Query<&mut RemoteMotion>| {
+                    monster_move(
+                        MOB,
+                        None,
+                        [0.0, 0.0, 30.0],
+                        7,
+                        path.clone(),
+                        MonsterMoveFacing::None,
+                        stop,
+                        duration_ms,
+                        flying,
+                        true,
+                        rooted,
+                        false,
+                        &mut commands,
+                        &index,
+                        &mut transforms,
+                        &mut riders,
+                        &mut remote,
+                    );
+                },
+            )
+            .unwrap();
+        }
+
+        /// The path ran out: `sample_splines` writes the endpoint and drops the `Spline`.
+        fn run_out(w: &mut World, e: Entity) {
+            w.get_mut::<Spline>(e).expect("a path to run out").start =
+                Instant::now() - Duration::from_secs(600);
+            w.run_system_once(crate::net::motion::sample_splines)
+                .unwrap();
+            assert!(w.get::<Spline>(e).is_none(), "the finished path is dropped");
+        }
+
+        fn held(w: &World, e: Entity) -> bool {
+            w.get::<FlyingHold>(e).is_some()
+        }
+
+        /// No packet follows the last point of a Flying path.
+        #[test]
+        fn a_finished_flying_path_leaves_the_unit_held() {
+            let (mut w, e) = world_with_unit();
+            monster(&mut w, &LEG, false, 3000, true, false);
+            assert!(held(&w, e) && w.get::<Spline>(e).is_some());
+            run_out(&mut w, e);
+            assert!(
+                held(&w, e),
+                "the hover idle outlives the path (`0x7c54f7` sets bit 0 only)"
+            );
+        }
+
+        /// A later ground path installs other spline flags (`0x7c6a63`), so the hold ends.
+        #[test]
+        fn a_later_grounded_move_ends_the_hold() {
+            let (mut w, e) = world_with_unit();
+            monster(&mut w, &LEG, false, 3000, true, false);
+            run_out(&mut w, e);
+            monster(&mut w, &LEG, false, 3000, false, false);
+            assert!(!held(&w, e), "a grounded path that moves ends it at once");
+            run_out(&mut w, e);
+            assert!(!held(&w, e));
+        }
+
+        /// A stop sets the spline's stopped bit (`0x7c6c00`).
+        #[test]
+        fn a_stop_ends_the_hold() {
+            let (mut w, e) = world_with_unit();
+            monster(&mut w, &LEG, false, 3000, true, false);
+            monster(&mut w, &[], true, 0, false, false);
+            assert!(!held(&w, e));
+        }
+
+        /// A Flying move with no duration and one point installs no spline, so it neither starts
+        /// nor ends the hold.
+        #[test]
+        fn a_zero_duration_flying_facing_keeps_the_hold() {
+            let (mut w, e) = world_with_unit();
+            monster(&mut w, &LEG, false, 3000, true, false);
+            run_out(&mut w, e);
+            monster(&mut w, &[[30.0, 0.0, 30.0]], false, 0, true, false);
+            assert!(held(&w, e), "the facing does not drop the airborne state");
+            let (mut w, e) = world_with_unit();
+            monster(&mut w, &[[0.0, 0.0, 30.0]], false, 0, true, false);
+            assert!(!held(&w, e), "nor does it hold a unit that was not");
+        }
+
+        /// A pinned unit takes no path (`0x6187c2`), so its hold is as it was.
+        #[test]
+        fn a_rooted_unit_keeps_its_hold() {
+            let (mut w, e) = world_with_unit();
+            monster(&mut w, &LEG, false, 3000, true, false);
+            run_out(&mut w, e);
+            monster(&mut w, &LEG, false, 3000, false, true);
+            assert!(held(&w, e));
+        }
+
+        fn create(
+            mover_flags: Option<u32>,
+            spline: Option<benilla_protocol::CreateSpline>,
+        ) -> SessionEvent {
+            SessionEvent::ObjectCreate {
+                guid: MOB,
+                kind: EntityKind::Unit,
+                display_id: None,
+                position: [0.0, 0.0, 30.0],
+                orientation: 0.0,
+                scale: 1.0,
+                speeds: None,
+                mover: mover_flags.map(|flags| benilla_protocol::MoverState {
+                    flags,
+                    pitch: 0.0,
+                    time: 0,
+                    fall_time: 0,
+                    jump: None,
+                }),
+                transport_progress: None,
+                transport: None,
+                spline,
+                fields: ObjectFields::default(),
+            }
+        }
+
+        fn ridden(time_passed_ms: u32) -> benilla_protocol::CreateSpline {
+            benilla_protocol::CreateSpline {
+                path: LEG.to_vec(),
+                id: 3,
+                time_passed_ms,
+                duration_ms: 3000,
+                flying: true,
+                cyclic: false,
+                run_mode: true,
+                facing: MonsterMoveFacing::None,
+            }
+        }
+
+        /// A create block is a fresh snapshot of the mover. The hover idle tests `HOVER` and bit
+        /// `0x800` (`FIXED_Z`, `0x5fd88d`); the wire's FLYING, CAN_FLY and LEVITATING bits are not
+        /// in it.
+        #[test]
+        fn a_create_block_holds_by_the_hover_bits_or_a_flying_path() {
+            use crate::creature_anim::move_flags;
+            let mut app = crate::game_plugins::schedule_tests::headless_client();
+            let world = app.world_mut();
+            let held_after = |world: &mut World, ev: SessionEvent| {
+                crate::net::handlers::dispatch(world, super::wire(vec![ev]));
+                let e = *world.resource::<GuidIndex>().0.get(&MOB).expect("indexed");
+                world.get::<FlyingHold>(e).is_some()
+            };
+            let wire_flying = 0x0100_0000 | 0x0080_0000 | move_flags::LEVITATING;
+            assert!(!held_after(world, create(Some(wire_flying), None)));
+            assert!(held_after(world, create(Some(move_flags::HOVER), None)));
+            assert!(
+                !held_after(world, create(Some(0), None)),
+                "a re-create without the bits clears it"
+            );
+            assert!(held_after(world, create(Some(move_flags::FIXED_Z), None)));
+            assert!(!held_after(world, create(None, None)));
+            // A Flying path, mid-ride or already finished (`create_spline` builds none).
+            assert!(held_after(world, create(None, Some(ridden(1000)))));
+            assert!(!held_after(world, create(None, None)));
+            assert!(held_after(world, create(None, Some(ridden(3000)))));
         }
     }
 }
