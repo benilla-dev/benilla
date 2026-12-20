@@ -1584,29 +1584,27 @@ mod tests {
         Some(app)
     }
 
-    /// Feet heights of a body dropped onto the floor under the WoW pin `(x, y, z)` and walked
-    /// `frames` grounded frames at 7 yd/s along the WoW heading `facing`, in WoW `z`.
+    /// Feet heights of the player's body put down at the WoW pin `(x, y, z)`, fallen onto the
+    /// floor under it and walked `frames` frames at 7 yd/s along the WoW heading `facing` through
+    /// [`step`], in WoW `z`.
     fn walk_wow(mut world: App, at: [f32; 3], facing: f32, frames: usize) -> Vec<f32> {
-        use benilla_assets::coords::wow_to_bevy;
+        use benilla_assets::coords::{bevy_to_wow, wow_to_bevy};
         world
             .world_mut()
             .run_system_once(move |world: benilla_world::collision::WorldCollision| {
-                let capsule = player_capsule();
-                let half = Vec3::Y * (CAPSULE_HEIGHT * 0.5);
-                let above = wow_to_bevy(at) + half;
-                let drop = world
-                    .cast_mover(&capsule, above, Vec3::NEG_Y * 2.0, SKIN_WIDTH)
-                    .map_or(0.0, |h| h.distance);
-                let mut center = above + Vec3::NEG_Y * drop;
+                // A fresh body's first frame is its switch, a fall from rest onto the floor.
+                let mut player = Player {
+                    pos: wow_to_bevy(at),
+                    ..Default::default()
+                };
+                for _ in 0..60 {
+                    frame(&world, &mut player, Vec3::ZERO, false);
+                }
                 let dir = wow_to_bevy([facing.cos(), facing.sin(), 0.0]);
-                let dt = std::time::Duration::from_secs_f32(TRAVEL_60FPS / 7.0);
-                let mut support = Support::default();
                 (0..frames)
                     .map(|_| {
-                        let g = grounded_step(&world, &capsule, center, dir * 7.0, dt, support);
-                        center = g.center - Vec3::Y * g.unsupported.unwrap_or(0.0);
-                        support.steep = g.steep_support;
-                        center.y - half.y
+                        frame(&world, &mut player, dir, false);
+                        bevy_to_wow(player.pos)[2]
                     })
                     .collect::<Vec<_>>()
             })
@@ -1683,20 +1681,17 @@ mod tests {
         let lowest = world
             .world_mut()
             .run_system_once(move |world: benilla_world::collision::WorldCollision| {
-                let capsule = player_capsule();
-                let half = Vec3::Y * (CAPSULE_HEIGHT * 0.5);
                 let feet = [AT[0], AT[1], height([AT[0], AT[1], 0.0])];
-                let mut center = wow_to_bevy(feet) + half;
+                let mut player = standing(Player {
+                    pos: wow_to_bevy(feet),
+                    ..Default::default()
+                });
                 let dir = wow_to_bevy([0.0, 1.0, 0.0]);
-                let dt = std::time::Duration::from_secs_f32(TRAVEL_60FPS / 7.0);
-                let mut support = Support::default();
                 let mut lowest = f32::MAX;
                 // 40 frames at a run: 4.7 yd, the seam at 1.3.
                 for _ in 0..40 {
-                    let g = grounded_step(&world, &capsule, center, dir * 7.0, dt, support);
-                    center = g.center - Vec3::Y * g.unsupported.unwrap_or(0.0);
-                    support.steep = g.steep_support;
-                    let w = bevy_to_wow(center - half);
+                    frame(&world, &mut player, dir, false);
+                    let w = bevy_to_wow(player.pos);
                     lowest = lowest.min(w[2] - height(w));
                 }
                 lowest
