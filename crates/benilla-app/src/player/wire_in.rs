@@ -123,7 +123,8 @@ pub(super) struct SelfSeat {
     pub(super) deck: Transform,
 }
 
-/// `self_pose` is the streamed self entity's translation and yaw, the take-control target;
+/// `self_pose` is the streamed self entity's translation, yaw and movement flags, the take-control
+/// target;
 /// `self_seat` its create's transport block.
 // `control`'s own transports query, passed through.
 #[allow(clippy::type_complexity)]
@@ -144,7 +145,7 @@ pub(super) fn apply_server_moves(
     mover: &mut crate::net::MoverClaim,
     self_guid: Option<u64>,
     transports: &super::TransportQuery,
-    self_pose: Option<(Vec3, f32)>,
+    self_pose: Option<(Vec3, f32, u32)>,
     self_seat: Option<SelfSeat>,
 ) -> ServerMoves {
     // A grant must be claimed: vmangos drops every `MSG_MOVE_*` for an unconfirmed mover
@@ -346,7 +347,7 @@ pub(super) fn apply_server_moves(
     // the login (`first`) settles, flags a stale world and seats the camera.
     let seizing = !player.active || lock.reseat;
     if seizing {
-        if let Some((pos, yaw)) = self_pose {
+        if let Some((pos, yaw, incoming)) = self_pose {
             let first = !player.active;
             lock.reseat = false;
             // A mover change tears down the outgoing mover's state, as the reference's
@@ -368,9 +369,13 @@ pub(super) fn apply_server_moves(
             if !first {
                 // `SetActiveMover` (`0x6006e0`) stops the outgoing mover (`0x619d50(0)`) and
                 // resets the incoming one with `0x619d50(1)`, which starts a fall from rest
-                // (`0x619da9` → `0x617b00` → `0x7c61c0`); the fall the reset above ended goes too.
+                // (`0x619da9` → `0x617b00` → `0x7c61c0`) unless the incoming mover's own flags
+                // hold swim, root or 0x800 (`0x7c61d6`). One already falling refuses it and keeps
+                // its fall, which the reset above ended, so a fall from rest stands in for it.
                 super::mover::stop_reference_fall(player);
-                super::mover::start_fall_from_rest(player);
+                if incoming & (move_flags::SWIMMING | move_flags::ROOT | move_flags::FIXED_Z) == 0 {
+                    super::mover::arm_reference_fall(player);
+                }
             }
             player.active = true;
             let mut yaw = yaw;
@@ -1345,7 +1350,7 @@ mod seat_tests {
                         Some(1),
                         &transports,
                         // The create's world position, which the seat replaces.
-                        Some((Vec3::new(-500.0, 0.0, 0.0), 0.0)),
+                        Some((Vec3::new(-500.0, 0.0, 0.0), 0.0, 0)),
                         Some(seat),
                     );
                     super::super::ride::carry(&mut player, &mut cam, &transports, &index);
@@ -1489,7 +1494,7 @@ mod claim_tests {
 
     /// Our body's server pose, which the control path seizes on a mover change.
     #[derive(Resource, Default)]
-    struct SelfPose(Option<(Vec3, f32)>);
+    struct SelfPose(Option<(Vec3, f32, u32)>);
 
     /// `SetActiveMover` (`0x6006e0`) resets the incoming mover with `0x619d50(1)`, whose
     /// `0x617b00` starts a fall from rest (`0x619da9` → `0x7c61c0`): a possession and its end each
@@ -1500,7 +1505,7 @@ mod claim_tests {
         let mut rounds = Rounds::new();
         rounds
             .world
-            .insert_resource(SelfPose(Some((Vec3::new(1.0, 20.0, 2.0), 0.0))));
+            .insert_resource(SelfPose(Some((Vec3::new(1.0, 20.0, 2.0), 0.0, 0))));
         rounds.world.resource_mut::<Player>().active = true;
         let falls = |rounds: &mut Rounds, update: (u64, bool)| {
             rounds.world.resource_mut::<Player>().ref_body.st.flags = 0;
@@ -1510,6 +1515,13 @@ mod claim_tests {
         };
         assert!(falls(&mut rounds, (CREATURE, true)), "the possession");
         assert!(falls(&mut rounds, (ME, true)), "its end");
+        // The incoming mover's own root refuses it.
+        rounds.world.insert_resource(SelfPose(Some((
+            Vec3::new(1.0, 20.0, 2.0),
+            0.0,
+            move_flags::ROOT,
+        ))));
+        assert!(!falls(&mut rounds, (CREATURE, true)), "a rooted creature");
     }
 
     /// The hover's end starts a fall (`0x61a620` → `0x7c61c0` at `0x61a637`), as the water walk's

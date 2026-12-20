@@ -505,9 +505,13 @@ pub(super) fn control(
         &mut world_q.5,
         self_guid,
         transports,
-        body.single()
-            .ok()
-            .map(|(_, t, ..)| (t.translation, server_ride::yaw_of(t.rotation))),
+        body.single().ok().map(|(_, t, state, ..)| {
+            (
+                t.translation,
+                server_ride::yaw_of(t.rotation),
+                state.map_or(0, |m| m.flags),
+            )
+        }),
         self_seat(&world_q.4),
     );
     let speed_acks = server_moves.speed_acks;
