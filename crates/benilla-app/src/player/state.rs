@@ -474,6 +474,13 @@ pub(crate) struct Player {
     /// The driven body's half-width and step ratio (`CMovement+0xb0`, `+0xb8`), mirrored from its
     /// [`crate::entities::CollisionBody`]: the reference mover's volume.
     pub(crate) collision_body: crate::entities::CollisionBody,
+    /// `0x5fa550` is false for the driven unit: fear, confusion, a charm or the server drives it,
+    /// not a player. That leg gives the mover step height 2.0 (`0x617430`), the class word
+    /// 0x102111 (`0x631608`) and the cos 80° floor (`0x636fa1`).
+    pub(crate) not_player_driven: bool,
+    /// The driven unit is a ghost player (`0x631648`-`0x631658`): its class word gains
+    /// [`benilla_world::collision::WorldCollision::GHOST_CLASS`], under which doors drop out.
+    pub(crate) ghost: bool,
     /// The reference mover's own `CMovement` fields, kept across frames: the falling bit and the
     /// steep-support bit with its anchor, the fall clock and arc, the locked heading
     /// ([`super::mover::step`]).

@@ -544,25 +544,50 @@ impl Plugin for PlayerPlugin {
 }
 
 /// Mirror the driven body's [`crate::entities::CollisionHeight`] onto [`Player`], whose swim depth
-/// lines are fractions of it; continuous, since a worldport re-streams the body and a possession
-/// swaps it.
+/// lines are fractions of it, with the unit facts its `CMovement` reads: whether a player drives
+/// it (`0x5fa550`) and whether it is a ghost player (`0x631648`). Continuous, since a worldport
+/// re-streams the body, a possession swaps it, and fear, charm or death change its fields.
 fn mirror_mover_collision_height(
     mut player: ResMut<Player>,
     mover: Query<
         (
             &crate::entities::CollisionHeight,
             Option<&crate::entities::CollisionBody>,
+            Option<(&crate::net::ObjectStore, &crate::net::NetEntity)>,
         ),
         With<Embodied>,
     >,
+    units: Query<(&crate::net::ObjectStore, &crate::net::NetEntity)>,
+    guids: Option<Res<crate::net::GuidIndex>>,
 ) {
-    if let Ok((&h, body)) = mover.single() {
+    if let Ok((&h, body, unit)) = mover.single() {
         if player.collision_height != h {
             player.collision_height = h;
         }
         let body = body.copied().unwrap_or_default();
         if player.collision_body != body {
             player.collision_body = body;
+        }
+        fn as_subject<'a>(
+            (store, net): (&'a crate::net::ObjectStore, &crate::net::NetEntity),
+        ) -> Option<ControlSubject<'a>> {
+            // `0x468460`'s mask 0x8 takes units and players (`0x5fa5a5`).
+            match net.kind {
+                benilla_protocol::EntityKind::Player => Some((&store.0, true)),
+                benilla_protocol::EntityKind::Unit => Some((&store.0, false)),
+                _ => None,
+            }
+        }
+        let (driven, ghost) = unit.and_then(as_subject).map_or((true, false), |subject| {
+            let driven = self_controlled(subject, |guid| {
+                as_subject(units.get(*guids.as_ref()?.0.get(&guid)?).ok()?)
+            });
+            // `0x631640`-`0x631656`: the type mask's player bit, then `PLAYER_FLAGS` 0x10.
+            (driven, subject.1 && subject.0.player_is_ghost())
+        });
+        if (!player.not_player_driven, player.ghost) != (driven, ghost) {
+            player.not_player_driven = !driven;
+            player.ghost = ghost;
         }
     }
 }

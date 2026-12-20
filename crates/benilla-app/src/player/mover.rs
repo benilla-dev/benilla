@@ -570,13 +570,38 @@ fn reference_fall_drop(st: &benilla_collision::resolve_integrator::IntegState, m
     ) as f32
 }
 
-/// The reference body's shape and limits for this frame, from the player's model.
+/// The class word `0x6315f0` gives the player's mover: 0x100111 while a player drives the unit and
+/// 0x102111 when `0x5fa550` says none does (`0x631608`), the liquid classes 0x30000 for a
+/// water-walker on its surface (`0x63162e`), and 0x8000 for a ghost player (`0x631658`).
+fn mover_class(player: &Player, water_walk: bool) -> u32 {
+    use benilla_world::collision::WorldCollision;
+    let mut class = if player.not_player_driven {
+        WorldCollision::UNIT_MOVER_CLASS
+    } else {
+        WorldCollision::UNIT_MOVER_CLASS & !0x2000
+    };
+    if water_walk {
+        class |= WorldCollision::WATER_WALK_CLASS;
+    }
+    if player.ghost {
+        class |= WorldCollision::GHOST_CLASS;
+    }
+    class
+}
+
+/// The reference body's shape and limits for this frame, from the player's model and its unit:
+/// the step height is `+0xb8` while a player drives the unit, else 2.0 (`0x617430`).
 fn shape_reference_body(player: &mut Player) {
+    let driven = !player.not_player_driven;
     let body = &mut player.ref_body;
     body.st.radius = player.collision_body.radius;
     body.height = player.collision_height.0;
-    body.step_height = player.collision_body.step;
-    body.player_driven = true;
+    body.step_height = if driven {
+        player.collision_body.step
+    } else {
+        super::CREATURE_STEP_UP_HEIGHT
+    };
+    body.player_driven = driven;
     // `0x7c61b0`'s default hover rise.
     body.hover_rise = HOVER_CLIMB_RATE;
     body.st.vmax_land = TERMINAL_VELOCITY;
@@ -599,6 +624,7 @@ pub(super) fn resolve_swim(
     player.ms_carry = total - ms;
     let ms = ms as i32;
     shape_reference_body(player);
+    let mask = mover_class(player, false);
     let body = &mut player.ref_body;
     // A stroke's direction bit keeps `0x634100`'s gate open; an idle swimmer runs no substep.
     body.st.flags = SWIMMING_BIT | if vel == Vec3::ZERO { 0 } else { 0x1 };
@@ -610,7 +636,7 @@ pub(super) fn resolve_swim(
     let disp = [v[0] * secs, v[1] * secs, v[2] * secs];
     let mut q = ReferenceWorld {
         world,
-        mask: benilla_world::collision::WorldCollision::UNIT_MOVER_CLASS,
+        mask,
         facets: Default::default(),
         water: None,
     };
@@ -701,7 +727,7 @@ pub(super) fn probe_down(
     shape_reference_body(player);
     let mut q = ReferenceWorld {
         world,
-        mask: benilla_world::collision::WorldCollision::UNIT_MOVER_CLASS,
+        mask: mover_class(player, false),
         facets: Default::default(),
         water: None,
     };
@@ -731,6 +757,7 @@ pub(super) fn resolve_reference(
     let horiz = bevy_to_wow(Vec3::new(player.horiz_vel.x, 0.0, player.horiz_vel.z));
     let speed = horiz[0].hypot(horiz[1]);
     shape_reference_body(player);
+    let mask = mover_class(player, water_floor.is_some());
     let body = &mut player.ref_body;
     let mut flags = body.st.flags & (STEEP_SUPPORT_BIT | FALLING_FAR_BIT);
     if speed > 0.0 {
@@ -773,12 +800,7 @@ pub(super) fn resolve_reference(
     let disp = [horiz[0] * secs, horiz[1] * secs, 0.0];
     let mut q = ReferenceWorld {
         world,
-        mask: benilla_world::collision::WorldCollision::UNIT_MOVER_CLASS
-            | if water_floor.is_some() {
-                benilla_world::collision::WorldCollision::WATER_WALK_CLASS
-            } else {
-                0
-            },
+        mask,
         facets: Default::default(),
         water: water_floor,
     };
@@ -1363,6 +1385,15 @@ mod tests {
     /// A headless world from a `(x, y)` polyline extruded across `z`, wound so every face's
     /// authored normal points up and back at the approaching body: faces are one-sided.
     fn world_from_profile(profile: &[(f32, f32)]) -> App {
+        world_from_profile_and(profile, &[]).0
+    }
+
+    /// [`world_from_profile`] with `extra` trimeshes spawned as colliders of their own, returned
+    /// in order.
+    fn world_from_profile_and(
+        profile: &[(f32, f32)],
+        extra: &[(Vec<Vec3>, Vec<[u32; 3]>)],
+    ) -> (App, Vec<Entity>) {
         const W: f32 = 3.0;
         let mut app = App::new();
         // `WorldCollision` needs the mover's trace exclusions, which the world plugins insert.
@@ -1395,8 +1426,20 @@ mod tests {
             Collider::trimesh(verts, tris),
             Transform::default(),
         ));
+        let extra = extra
+            .iter()
+            .map(|(v, t)| {
+                app.world_mut()
+                    .spawn((
+                        RigidBody::Static,
+                        Collider::trimesh(v.clone(), t.clone()),
+                        Transform::default(),
+                    ))
+                    .id()
+            })
+            .collect();
         app.update(); // one frame builds Position/Rotation and the spatial-query trees
-        app
+        (app, extra)
     }
 
     fn player_capsule() -> Collider {
@@ -1751,6 +1794,83 @@ mod tests {
         );
     }
 
+    /// The ghost's door list ([`benilla_world::collision::MoverTraceExclusions`]) drops a collider
+    /// from the player's query only under the ghost bit 0x8000 its class word carries
+    /// (`0x631658` → `0x5f85f0`): a living player still meets the door.
+    #[test]
+    fn only_a_ghost_walks_through_the_excluded_door() {
+        // A door across the walk at x = 5, facing the body, a collider of its own.
+        let door = (
+            vec![
+                Vec3::new(5.0, 0.0, -3.0),
+                Vec3::new(5.0, 0.0, 3.0),
+                Vec3::new(5.0, 4.0, 3.0),
+                Vec3::new(5.0, 4.0, -3.0),
+            ],
+            vec![[0, 1, 2], [0, 2, 3]],
+        );
+        let (mut app, doors) = world_from_profile_and(&[(-20.0, 0.0), (20.0, 0.0)], &[door]);
+        let door = doors[0];
+        app.world_mut()
+            .resource_mut::<benilla_world::collision::MoverTraceExclusions>()
+            .0
+            .insert(door);
+        let walked = |app: &mut App, ghost: bool| {
+            app.world_mut()
+                .run_system_once(move |world: benilla_world::collision::WorldCollision| {
+                    let mut player = standing(Player {
+                        pos: Vec3::new(3.0, 0.0, 0.0),
+                        ghost,
+                        ..Default::default()
+                    });
+                    for _ in 0..60 {
+                        frame(&world, &mut player, Vec3::X, false);
+                    }
+                    player.pos.x
+                })
+                .unwrap()
+        };
+        let living = walked(&mut app, false);
+        let ghost = walked(&mut app, true);
+        assert!(
+            living < 5.0,
+            "a living player stops at the door: x {living}"
+        );
+        assert!(ghost > 7.0, "a ghost walks through it: x {ghost}");
+    }
+
+    /// A body no player drives (feared, charmed, confused: `0x5fa550` false) steps with 2.0, not
+    /// its `+0xb8` (`0x617430`), so it walks up a 1.5 yd riser a player-driven body stops at.
+    #[test]
+    fn a_body_no_player_drives_steps_two_yards() {
+        let mut app = world_from_profile(&[(-20.0, 0.0), (5.0, 0.0), (5.0, 1.5), (20.0, 1.5)]);
+        let walked = |app: &mut App, not_player_driven: bool| {
+            app.world_mut()
+                .run_system_once(move |world: benilla_world::collision::WorldCollision| {
+                    let mut player = standing(Player {
+                        pos: Vec3::new(3.0, 0.0, 0.0),
+                        not_player_driven,
+                        ..Default::default()
+                    });
+                    for _ in 0..60 {
+                        frame(&world, &mut player, Vec3::X, false);
+                    }
+                    player.pos
+                })
+                .unwrap()
+        };
+        let driven = walked(&mut app, false);
+        let feared = walked(&mut app, true);
+        assert!(
+            driven.x < 5.0 && driven.y < 0.01,
+            "a player-driven body stops at the riser: {driven}"
+        );
+        assert!(
+            feared.x > 6.0 && (feared.y - 1.5).abs() < 0.01,
+            "a body no player drives steps up it: {feared}"
+        );
+    }
+
     #[test]
     fn a_landing_a_wall_slowed_walks_on_for_the_frames_rest() {
         // A body landing aslant against the wall: the airborne step takes speed off `+0x84`
@@ -1830,7 +1950,6 @@ mod tests {
             "and walks the rest along the wall: {whole_along} against {first_along}"
         );
     }
-
 
     #[test]
     fn a_body_stopped_on_a_stair_nosing_stands_on_the_tread() {
