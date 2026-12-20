@@ -1083,6 +1083,7 @@ pub(super) fn control(
             held: player.settling,
             gated,
             mover: world_q.6.foreign_mover.or(self_guid),
+            input_owned: may_translate && !player.settling,
         };
         let precast_ended = movement_net::stream_self_movement(
             &net.0 .0,

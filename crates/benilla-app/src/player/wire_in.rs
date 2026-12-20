@@ -370,10 +370,12 @@ pub(super) fn apply_server_moves(
                 // `SetActiveMover` (`0x6006e0`) stops the outgoing mover (`0x619d50(0)`) and
                 // resets the incoming one with `0x619d50(1)`, which starts a fall from rest
                 // (`0x619da9` → `0x617b00` → `0x7c61c0`) unless the incoming mover's own flags
-                // hold swim, root or 0x800 (`0x7c61d6`). One already falling refuses it and keeps
-                // its fall, which the reset above ended, so a fall from rest stands in for it.
+                // hold swim, root or 0x800 (`0x7c61d6`), and skips it for any running spline
+                // (`0x619d98`-`0x619d9e`). One already falling refuses it and keeps its fall,
+                // which the reset above ended, so a fall from rest stands in for it.
                 super::mover::stop_reference_fall(player);
-                if incoming & (move_flags::SWIMMING | move_flags::ROOT | move_flags::FIXED_Z) == 0 {
+                let refused = move_flags::SWIMMING | move_flags::ROOT | move_flags::FIXED_Z;
+                if !player.server_riding && incoming & refused == 0 {
                     super::mover::arm_reference_fall(player);
                 }
             }
@@ -472,7 +474,6 @@ fn snap_near_teleport(player: &mut Player, cam_yaw: &mut f32, t: &TeleportMessag
     player.move_flags = 0;
     player.pitch_keys = None;
     player.mover_pitch = 0.0;
-    player.airborne_since = None; // a snap ends any jump arc (no phantom FALL_LAND)
     hold_until_resident(player, now);
     // Voids any self ride: `drive_self_ride` drops it rather than mirror the stale pose over this.
     player.ride_abort = true;
@@ -486,6 +487,7 @@ fn snap_near_teleport(player: &mut Player, cam_yaw: &mut f32, t: &TeleportMessag
 fn teleport_fall(player: &mut Player) {
     player.swimming = false;
     super::mover::stop_reference_fall(player);
+    // A teleport ends any jump arc, with no FALL_LAND.
     player.airborne_since = None;
     player.vel_y = 0.0;
     player.fall_far = false;
@@ -550,8 +552,9 @@ fn apply_self_move(
 
     // Lift the merged modes into typed state, as `move_flags` is rebuilt every frame; the
     // reference's merge applies swimming too (`0x61a1af` → `0x61a230`). `.cheat fly` sends
-    // SWIMMING with LEVITATING.
-    super::swim::set_swimming(player, player.move_flags & move_flags::SWIMMING != 0);
+    // SWIMMING with LEVITATING. The merge is a plain write (`0x618deb`): a word that drops
+    // SWIMMING runs no StopSwim, so `.cheat fly off`'s heartbeat leaves an idle body hanging.
+    player.swimming = player.move_flags & move_flags::SWIMMING != 0;
     // The walk bit is lifted too, normally our own echoed back; else a server move would clear it
     // under a set latch, and the next frame would re-announce the gait.
     player.walking = player.move_flags & move_flags::WALK_MODE != 0;
@@ -636,6 +639,11 @@ fn apply_self_move(
             hold_until_resident(player, now);
         }
         teleport_fall(player);
+    }
+    // `MSG_MOVE_STOP_SWIM` runs StopSwim after the pose is written (`0x618f20` places the mover
+    // through `0x7c6420`, then `0x7c6e80` at `0x61a20f`), so its fall starts at the new height.
+    if m.stop_swim {
+        super::swim::stop_swim(player);
     }
 }
 
@@ -1156,6 +1164,17 @@ mod self_teleport_tests {
         flags: u32,
         setup: impl FnOnce(&mut Player),
     ) -> Player {
+        applied_relay(to, teleport, false, flags, setup)
+    }
+
+    /// [`applied_with`] for a relay that may be `MSG_MOVE_STOP_SWIM`.
+    fn applied_relay(
+        to: [f32; 3],
+        teleport: bool,
+        stop_swim: bool,
+        flags: u32,
+        setup: impl FnOnce(&mut Player),
+    ) -> Player {
         let mut world = World::new();
         world.init_resource::<Time>();
         let mut player = Player {
@@ -1174,6 +1193,7 @@ mod self_teleport_tests {
             jump: None,
             transport: None,
             teleport,
+            stop_swim,
         };
         world
             .run_system_once(
@@ -1214,20 +1234,28 @@ mod self_teleport_tests {
         assert_eq!(rooted.ref_body.st.flags & FALLING_BIT, 0, "root refuses");
     }
 
-    /// A server-authored move that clears SWIMMING (`.cheat fly off`) is StopSwim (`0x7c6e80`), so
-    /// an idle body starts a fall (`0x7c6e9a` → `0x7c61c0`) instead of hanging.
+    /// A relayed `MSG_MOVE_STOP_SWIM` runs StopSwim after placing the mover (`0x618f20` via
+    /// `0x7c6420`, then `0x7c6e80` at `0x61a20f`): the fall starts from the new height.
     #[test]
-    fn a_server_cleared_swim_starts_a_fall() {
+    fn a_relayed_stop_swim_falls_from_the_new_height() {
+        let p = applied_relay([16_222.0, 16_252.0, 30.0], false, true, 0, |p| {
+            p.swimming = true;
+        });
+        assert!(!p.swimming);
+        assert_ne!(p.ref_body.st.flags & super::super::mover::FALLING_BIT, 0);
+        assert_eq!(p.ref_body.st.f7c, 30.0, "launched at the relayed z");
+    }
+
+    /// Any other relay merges its word plainly (`0x618deb`): `.cheat fly off`'s heartbeat drops
+    /// SWIMMING without StopSwim, and the idle body hangs, as the stock client's does.
+    #[test]
+    fn a_relayed_heartbeat_that_clears_swimming_hangs() {
         let p = applied_with([16_222.0, 16_252.0, 30.0], false, 0, |p| {
             p.swimming = true;
             p.modes.levitating = true;
         });
         assert!(!p.swimming);
-        assert_ne!(
-            p.ref_body.st.flags & super::super::mover::FALLING_BIT,
-            0,
-            "the swim's end falls"
-        );
+        assert_eq!(p.ref_body.st.flags & super::super::mover::FALLING_BIT, 0);
     }
 
     /// Our own mover's `MSG_MOVE_TELEPORT` reaches the teleport apply `0x617e90` (`0x6186ee`,
@@ -1522,6 +1550,13 @@ mod claim_tests {
             move_flags::ROOT,
         ))));
         assert!(!falls(&mut rounds, (CREATURE, true)), "a rooted creature");
+        // Any running spline skips it (`0x619d98`-`0x619d9e`).
+        rounds
+            .world
+            .insert_resource(SelfPose(Some((Vec3::new(1.0, 20.0, 2.0), 0.0, 0))));
+        rounds.world.resource_mut::<Player>().server_riding = true;
+        rounds.world.resource_mut::<Player>().ride_grounded = true;
+        assert!(!falls(&mut rounds, (ME, true)), "on a ride");
     }
 
     /// The hover's end starts a fall (`0x61a620` → `0x7c61c0` at `0x61a637`), as the water walk's
@@ -1540,6 +1575,22 @@ mod claim_tests {
             rounds.claims(&[]);
             let flags = rounds.world.resource::<Player>().ref_body.st.flags;
             assert_ne!(flags & FALLING_BIT, 0, "{mode:?}'s end falls");
+            // On a taxi, a running flying spline refuses it (`0x7c61c0`-`0x7c61d4`).
+            let mut rounds = Rounds::new();
+            {
+                let mut p = rounds.world.resource_mut::<Player>();
+                p.server_riding = true;
+                p.ride_grounded = false;
+            }
+            rounds.world.write_message(MoveModeMessage {
+                guid: ME,
+                counter: 0,
+                mode,
+                apply: false,
+            });
+            rounds.claims(&[]);
+            let flags = rounds.world.resource::<Player>().ref_body.st.flags;
+            assert_eq!(flags & FALLING_BIT, 0, "{mode:?}'s end on a taxi");
         }
     }
 

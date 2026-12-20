@@ -526,10 +526,12 @@ impl benilla_collision::assemble::World for ReferenceWorld<'_, '_, '_> {
     }
 }
 
-/// `0x7c61c0`: a fall from rest, refused while swimming, falling, rooted or with 0x800 set
+/// `0x7c61c0`: a fall from rest, refused on a running flying spline (`+0xa4`, its 0x4 clear and
+/// 0x200 set, `0x7c61c0`-`0x7c61d4`) and while swimming, falling, rooted or with 0x800 set
 /// (`0x203800`, `0x7c61d6`); whether it started.
 pub(super) fn start_fall_from_rest(player: &mut Player) -> bool {
-    let refused = player.swimming
+    let refused = (player.server_riding && !player.ride_grounded)
+        || player.swimming
         || player.ref_body.st.flags & FALLING_BIT != 0
         || player.modes.rooted
         || player.move_flags & crate::creature_anim::move_flags::FIXED_Z != 0;
@@ -544,7 +546,9 @@ pub(super) fn start_fall_from_rest(player: &mut Player) -> bool {
 /// `0x7c6d4d`-`0x7c6d5e`), and a stop that leaves the body falling keeps its bits and returns 0,
 /// so it sends no stop (`0x7c6bd6`-`0x7c6be8`, `0x7c6d66`-`0x7c6d78`); the landing applies it
 /// (`0x61ab2d`, `0x61ab3d`). The word to send instead: `now` with such an axis's bits and FALLING.
-pub(super) fn stop_released_axes(player: &mut Player, prev: u32, now: u32) -> u32 {
+/// The fall's arc starts at `at`, so a landing in the mover's next step is the arc's landing
+/// (`0x635a7d` → `0x61ab20`, then `0x61a820`'s `0xc9`).
+pub(super) fn stop_released_axes(player: &mut Player, prev: u32, now: u32, at: f32) -> u32 {
     use crate::creature_anim::move_flags as f;
     let mut word = now;
     for axis in [f::FORWARD | f::BACKWARD, f::STRAFE_LEFT | f::STRAFE_RIGHT] {
@@ -556,6 +560,11 @@ pub(super) fn stop_released_axes(player: &mut Player, prev: u32, now: u32) -> u3
         player.steep_support = false;
         if start_fall_from_rest(player) {
             player.rest = None;
+            player.airborne_since = Some(at);
+            player.jump_zspeed = 0.0;
+            player.fall_start_y = player.pos.y;
+            player.fall_far = false;
+            player.airborne_dirs = prev & f::ANY_MOVE;
         }
         if player.ref_body.st.flags & FALLING_BIT != 0 {
             word |= prev & axis | f::FALLING;
@@ -1950,7 +1959,7 @@ mod tests {
                         ..Default::default()
                     });
                     player.ref_body.st.flags = flags;
-                    stop_released_axes(&mut player, release, 0);
+                    stop_released_axes(&mut player, release, 0, 0.0);
                     for _ in 0..90 {
                         frame(&world, &mut player, Vec3::ZERO, false);
                     }
@@ -2178,7 +2187,7 @@ mod tests {
                         let moving = i < walk;
                         if i == walk {
                             at_stop = player.pos;
-                            stop_released_axes(&mut player, FORWARD, 0);
+                            stop_released_axes(&mut player, FORWARD, 0, 0.0);
                         }
                         let out = step(
                             &mut player,
@@ -2261,7 +2270,7 @@ mod tests {
                     .map(|i| {
                         let moving = i % 24 < 4;
                         if i % 24 == 4 {
-                            stop_released_axes(&mut player, FORWARD, 0);
+                            stop_released_axes(&mut player, FORWARD, 0, 0.0);
                         }
                         let out = step(
                             &mut player,
