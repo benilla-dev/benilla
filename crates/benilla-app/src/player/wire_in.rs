@@ -459,14 +459,15 @@ fn snap_near_teleport(player: &mut Player, cam_yaw: &mut f32, t: &TeleportMessag
     hold_until_resident(player, now);
     // Voids any self ride: `drive_self_ride` drops it rather than mirror the stale pose over this.
     player.ride_abort = true;
-    // `0x617e90` ends the spline (`0x619e80`) and then starts a fall from rest itself
-    // (`0x7c61c0`), refused while swimming, rooted or already falling (`0x7c61d6`). Armed here,
-    // not left to the mover's hold frame, which a ride still running this frame skips: a taxi
-    // ends in this snap onto its node, above the floor.
-    if !player.swimming
-        && !player.modes.rooted
-        && player.ref_body.st.flags & super::mover::FALLING_BIT == 0
-    {
+    // `0x7c69a0`'s mask also clears swimming (`0x7c69c2`), and its `0x7c6290` ends a fall
+    // (`0x7c69d6`); the depth test enters the swim again where the water is deep enough.
+    player.swimming = false;
+    super::mover::stop_reference_fall(player);
+    // Then `0x617e90` starts a fall from rest itself (`0x617f58` → `0x7c61c0`), whose refusal
+    // `0x203800` (`0x7c61d6`) finds only root and 0x800 left. Armed here, not left to the mover's
+    // hold frame, which a ride still running this frame skips: a taxi ends in this snap onto its
+    // node, above the floor.
+    if !player.modes.rooted {
         super::mover::arm_reference_fall(player);
     }
 }
@@ -979,16 +980,46 @@ mod teleport_tests {
                 && player.ref_body.st.fa0 == 0.0,
             "`0x617e90` starts a fall from rest (`0x7c61c0`)"
         );
+        // `0x7c69a0` clears swimming and ends a fall first (`0x7c69c2`, `0x7c69d6`), so neither
+        // refuses the fall start; root does (`0x7c61d6`).
         let mut swimmer = Player {
             active: true,
             swimming: true,
             ..Default::default()
         };
         snap_near_teleport(&mut swimmer, &mut cam_yaw, &t, 10.0);
+        assert!(
+            !swimmer.swimming
+                && swimmer.ref_body.st.flags & super::super::mover::FALLING_BIT != 0
+                && swimmer.ref_body.st.fa0 == 0.0,
+            "a swimmer falls from rest"
+        );
+        let mut faller = Player {
+            active: true,
+            ..Default::default()
+        };
+        super::super::mover::start_reference_fall(&mut faller, -12.0, 900, 40.0);
+        faller.ref_body.st.flags |= 0x4000;
+        snap_near_teleport(&mut faller, &mut cam_yaw, &t, 10.0);
+        let st = &faller.ref_body.st;
+        assert!(
+            st.flags & super::super::mover::FALLING_BIT != 0
+                && st.flags & 0x4000 == 0
+                && st.fa0 == 0.0
+                && st.f78 == 0
+                && st.f7c == t.position[2],
+            "a fall in progress restarts from rest at the arrival"
+        );
+        let mut rooted = Player {
+            active: true,
+            ..Default::default()
+        };
+        rooted.modes.rooted = true;
+        snap_near_teleport(&mut rooted, &mut cam_yaw, &t, 10.0);
         assert_eq!(
-            swimmer.ref_body.st.flags & super::super::mover::FALLING_BIT,
+            rooted.ref_body.st.flags & super::super::mover::FALLING_BIT,
             0,
-            "refused while swimming (`0x7c61d6`)"
+            "refused while rooted (`0x7c61d6`)"
         );
     }
 
