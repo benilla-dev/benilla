@@ -2132,7 +2132,7 @@ mod tests {
     fn a_body_stopped_anywhere_on_the_auction_house_stairs_stands_there() {
         // Stopped after every frame count of the climb, the body stands where it stopped: the
         // substep loop runs only for a direction or fall bit (`0x634100`), so nothing re-classifies
-        // a stopped body's support or starts it falling, as a live tap at 95.24 once did.
+        // a stopped body's support, and only a stop on steep support starts a fall.
         let Some(mut world) = world_from_wmo("Azeroth", "stormwind.wmo", -8807.0, 652.0, 12.0)
         else {
             return;
@@ -2151,6 +2151,7 @@ mod tests {
                         ..Default::default()
                     });
                     let mut stopped = None;
+                    let mut steep = false;
                     for i in 0..walk + 20 {
                         let moving = i < walk;
                         let out = step(
@@ -2169,6 +2170,23 @@ mod tests {
                         if i == walk {
                             stopped = Some(player.pos);
                         }
+                        if i == walk - 1 {
+                            steep = player.ref_body.st.flags & STEEP_SUPPORT_BIT != 0;
+                        }
+                        // A stop on steep support falls (`0x7c6bce` → `0x7c61c0`) onto the
+                        // step below, a riser of under 0.3 yd; it must land and then stand.
+                        if steep && i > walk && i <= walk + 10 {
+                            let from = stopped.expect("stopped");
+                            if out.grounded {
+                                if from.y - player.pos.y > 0.3 || player.pos.y > from.y {
+                                    moved.push((walk, i, out.grounded, stopped, player.pos));
+                                    break;
+                                }
+                                steep = false;
+                                stopped = Some(player.pos);
+                            }
+                            continue;
+                        }
                         if i > walk && (!out.grounded || Some(player.pos) != stopped) {
                             moved.push((walk, i, out.grounded, stopped, player.pos));
                             break;
@@ -2181,11 +2199,16 @@ mod tests {
         assert!(moved.is_empty(), "stopped bodies that moved: {moved:?}");
     }
 
+    /// The same stairs taken in taps, the reporter's "pressing forward a bit": the taps climb onto
+    /// the porch floor (z 96.2), and leave the ground only where the reference does. The exe's own
+    /// `0x634040`, run over these passes on the same facets, starts a fall at the porch's handrail
+    /// post, a 79° face from z 96.18 to 97.21 at (-8807.8, 661.7): the body rides partway up it,
+    /// finds no walkable support and drops back onto the porch. A tap that ends on steep support
+    /// falls too, as StopMove does (`0x7c6bce` → `0x7c61c0`), and lands on the step below.
     #[test]
-    fn short_presses_up_the_auction_house_stairs_never_leave_the_ground() {
-        // The same stairs taken in taps, the reporter's "pressing forward a bit": every stop
-        // rests the body on whatever edge it reached. The kerb's lip is shared by its top and its
-        // 53° bevel, an edge tie ([`benilla_world`]'s `EDGE_TIE`); picking one face lifts it off.
+    fn short_presses_up_the_auction_house_stairs_leave_the_ground_only_where_the_reference_does() {
+        const POST: [f32; 2] = [-8807.45, 661.45];
+        const PORCH: f32 = 96.2;
         let Some(mut world) = world_from_wmo("Azeroth", "stormwind.wmo", -8807.0, 652.0, 12.0)
         else {
             return;
@@ -2193,7 +2216,7 @@ mod tests {
         let rows = world
             .world_mut()
             .run_system_once(|world: benilla_world::collision::WorldCollision| {
-                use benilla_assets::coords::wow_to_bevy;
+                use benilla_assets::coords::{bevy_to_wow, wow_to_bevy};
                 let mut time = Time::default();
                 time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
                 let mut player = standing(Player {
@@ -2218,25 +2241,45 @@ mod tests {
                             None,
                             AIR_NUDGE_SPEED,
                         );
-                        (moving, out.grounded, player.pos.y)
+                        let flags = player.ref_body.st.flags;
+                        (moving, out.grounded, bevy_to_wow(player.pos), flags)
                     })
                     .collect::<Vec<_>>()
             })
             .unwrap();
-        let airborne: Vec<_> = rows
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| !r.1)
-            .map(|(i, r)| (i, r.0, r.2))
-            .collect();
+        let mut stray = Vec::new();
+        let mut i = 1;
+        while i < rows.len() {
+            if rows[i].1 || !rows[i - 1].1 {
+                i += 1;
+                continue;
+            }
+            let (_, _, from, before) = rows[i - 1];
+            let Some(land) = (i..rows.len()).find(|&j| rows[j].1) else {
+                stray.push((i, from, None));
+                break;
+            };
+            let to = rows[land].2;
+            let at_post = (from[0] - POST[0]).hypot(from[1] - POST[1]) < 1.0;
+            let steep_stop = !rows[i].0 && before & STEEP_SUPPORT_BIT != 0;
+            let lands = if at_post {
+                (to[2] - PORCH).abs() < 0.05
+            } else {
+                to[2] <= from[2] && from[2] - to[2] < 0.1
+            };
+            if !(at_post || steep_stop) || !lands {
+                stray.push((i, from, Some(to)));
+            }
+            i = land + 1;
+        }
         assert!(
-            airborne.is_empty(),
-            "no frame of a tapped climb may leave the ground: {airborne:?}"
+            stray.is_empty(),
+            "falls the reference does not start: {stray:?}"
         );
+        let end = rows.last().unwrap().2;
         assert!(
-            rows.last().unwrap().2 > 96.1,
-            "the taps must reach the porch: {:?}",
-            rows.last()
+            rows.last().unwrap().1 && (end[2] - PORCH).abs() < 0.05,
+            "the taps end on the porch floor: {end:?}"
         );
     }
 
