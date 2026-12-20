@@ -127,7 +127,7 @@ pub(super) fn step(
             drop: -mean_vy * dt,
         };
         let horiz = nudge.unwrap_or(player.horiz_vel);
-        if !super::edge::may_resolve(world, player.pos, horiz * dt, sweep, player.collision_body) {
+        if !super::edge::may_resolve(world, player.pos, horiz * dt, sweep, swept_body(player)) {
             if nudge.is_some() {
                 player.horiz_vel = horiz;
                 player.arc_dirs_set = true;
@@ -175,10 +175,8 @@ pub(super) fn step(
             arm_reference_fall(player);
         }
     }
-    // The near-teleport arrival and the active-mover switch start a fall from rest (`0x7c61c0`
-    // through `0x7c61e4`): an arrival holds the body until its ground streams in, and a body's
-    // first frame is its switch, so both leave it falling at 0, and it lands where the world has a
-    // floor.
+    // A held body and a body's first frame, the login's mover switch (`0x619d50(1)` →
+    // `0x617b00` → `0x7c61c0`), fall from rest, so each lands where the world has a floor.
     if held || player.ref_body.st.radius == 0.0 {
         arm_reference_fall(player);
     }
@@ -290,7 +288,7 @@ pub(super) fn step(
             player.pos,
             player.horiz_vel * dt,
             sweep,
-            player.collision_body,
+            swept_body(player),
         ) {
             player.vel_y = vel_y_cmd;
             if jumped || knocked {
@@ -528,6 +526,32 @@ impl benilla_collision::assemble::World for ReferenceWorld<'_, '_, '_> {
     }
 }
 
+/// `0x7c61c0`: a fall from rest, refused while swimming, falling, rooted or with 0x800 set
+/// (`0x203800`, `0x7c61d6`); whether it started.
+pub(super) fn start_fall_from_rest(player: &mut Player) -> bool {
+    let refused = player.swimming
+        || player.ref_body.st.flags & FALLING_BIT != 0
+        || player.modes.rooted
+        || player.move_flags & crate::creature_anim::move_flags::FIXED_Z != 0;
+    if !refused {
+        arm_reference_fall(player);
+    }
+    !refused
+}
+
+/// The body the swept-box gate grows by: the step height `0x633c8c` asks of `0x617430`, `+0xb8`
+/// while a player drives the unit and 2.0 otherwise, as the resolver's.
+pub(super) fn swept_body(player: &Player) -> crate::entities::CollisionBody {
+    crate::entities::CollisionBody {
+        radius: player.collision_body.radius,
+        step: if player.not_player_driven {
+            super::CREATURE_STEP_UP_HEIGHT
+        } else {
+            player.collision_body.step
+        },
+    }
+}
+
 /// `StartFalling(0)` (`0x7c61f0(0)`) on the reference body: FALLING set, 0x200000 and 0x4000000
 /// cleared, the fall clock zeroed, the arc launched at 0 from the current height.
 pub(super) fn arm_reference_fall(player: &mut Player) {
@@ -593,14 +617,11 @@ fn mover_class(player: &Player, water_walk: bool) -> u32 {
 /// the step height is `+0xb8` while a player drives the unit, else 2.0 (`0x617430`).
 fn shape_reference_body(player: &mut Player) {
     let driven = !player.not_player_driven;
+    let step = swept_body(player).step;
     let body = &mut player.ref_body;
     body.st.radius = player.collision_body.radius;
     body.height = player.collision_height.0;
-    body.step_height = if driven {
-        player.collision_body.step
-    } else {
-        super::CREATURE_STEP_UP_HEIGHT
-    };
+    body.step_height = step;
     body.player_driven = driven;
     // `0x7c61b0`'s default hover rise.
     body.hover_rise = HOVER_CLIMB_RATE;
@@ -1333,6 +1354,11 @@ pub(crate) fn step_up(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::player::state::STEP_UP_ADVANCE;
+    use crate::player::AIR_NUDGE_SPEED;
+    use crate::player::CAPSULE_RADIUS;
+    use bevy::ecs::system::RunSystemOnce;
 
     /// The wedge-rest thresholds the remote mover's capsule descent must stay clear of: a frame
     /// stalls under 15% of gravity's intended drop while falling faster than 1 yd/s, and three
@@ -1362,16 +1388,11 @@ mod tests {
     }
 
     /// A test body standing where it is placed: past the fall its active-mover switch starts
-    /// (`0x7c61c0` through `0x7c61e4`), which a fresh [`Player`]'s first frame takes.
+    /// (`0x619d50(1)` → `0x7c61c0`), which a fresh [`Player`]'s first frame takes.
     fn standing(mut player: Player) -> Player {
         player.ref_body.st.radius = player.collision_body.radius;
         player
     }
-    use super::*;
-    use crate::player::state::STEP_UP_ADVANCE;
-    use crate::player::AIR_NUDGE_SPEED;
-    use crate::player::CAPSULE_RADIUS;
-    use bevy::ecs::system::RunSystemOnce;
 
     /// A Stormwind Trade District kerb: a 0.28 yd sidewalk behind a ~61° bevel, profiled from a
     /// `stup` scan at the spot.
@@ -1886,6 +1907,32 @@ mod tests {
             })
             .unwrap();
         assert!(y.abs() < 0.01, "the body falls onto the floor: y {y}");
+    }
+
+    /// `0x7c61c0` refuses on `0x203800` (`0x7c61d6`): 0x800 as well as swim, fall and root.
+    #[test]
+    fn the_fall_from_rest_refuses_under_0x800() {
+        let mut player = Player {
+            move_flags: crate::creature_anim::move_flags::FIXED_Z,
+            ..Default::default()
+        };
+        assert!(!start_fall_from_rest(&mut player));
+        assert_eq!(player.ref_body.st.flags & FALLING_BIT, 0);
+        player.move_flags = 0;
+        assert!(start_fall_from_rest(&mut player));
+    }
+
+    /// The swept-box gate grows by the resolver's step (`0x633c8c` → `0x617430`): 2.0 for a unit
+    /// no player drives.
+    #[test]
+    fn the_gate_steps_two_yards_for_a_body_no_player_drives() {
+        let mut player = Player::default();
+        assert_eq!(swept_body(&player).step, player.collision_body.step);
+        player.not_player_driven = true;
+        assert_eq!(
+            swept_body(&player).step,
+            super::super::CREATURE_STEP_UP_HEIGHT
+        );
     }
 
     #[test]

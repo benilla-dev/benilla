@@ -198,15 +198,11 @@ pub(super) fn drive_self_ride(
             player.horiz_vel = Vec3::ZERO;
             // A flying spline's end starts a fall from rest: `0x61a820` stops the mover at the
             // spline's end (`0x7c6c00`), which marks the spline ended and, for its flag 0x200,
-            // jumps to `0x7c61c0`; that refuses while swimming, falling or rooted (`0x203800`,
-            // `0x7c61d6`). A taxi lands this way on the floor under its node. A ground path's end
+            // jumps to `0x7c61c0`; that refuses while swimming, falling, rooted or under 0x800
+            // (`0x203800`, `0x7c61d6`). A taxi lands this way on the floor under its node. A ground path's end
             // stands where it is.
-            if !player.ride_grounded
-                && !player.swimming
-                && !player.modes.rooted
-                && player.ref_body.st.flags & super::mover::FALLING_BIT == 0
-            {
-                super::mover::arm_reference_fall(&mut player);
+            if !player.ride_grounded {
+                super::mover::start_fall_from_rest(&mut player);
             }
             // The newest spline id: a cut-short ride ended in a fresh stop spline, and vmangos
             // ignores an ack for an older one (`MovementHandler.cpp:807`), then drops our movement.

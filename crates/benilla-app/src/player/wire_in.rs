@@ -299,11 +299,15 @@ pub(super) fn apply_server_moves(
             player.fall_far = false;
         }
         // A hover grant jumps you (`Player::hover_launch`): the reference's handler (`0x61a620`)
-        // runs `CMovement::Jump` (`0x7c6230`) on enable and `StartFalling` (`0x7c61c0`) on disable
+        // runs `CMovement::Jump` (`0x7c6230`) on enable and `0x7c61c0` on disable (`0x61a637`)
         // before it sets the flag (`0x7c7310`), so Levitate cast while swimming leaves the water.
-        // Disable needs nothing: with `hover_offset` at zero the body falls from rest by itself.
         else if m.mode == MoveMode::Hover && m.apply {
             player.hover_launch = true;
+        }
+        // The hover's end, and the water walk's (`0x61a430` → `0x7c61c0` at `0x61a467`), start a
+        // fall from rest.
+        else if matches!(m.mode, MoveMode::Hover | MoveMode::WaterWalk) && !m.apply {
+            super::mover::start_fall_from_rest(player);
         }
         let facing = player.face_yaw.rem_euclid(std::f32::consts::TAU);
         let _ = net_cmds.0.send(ClientCommand::MoveModeAck {
@@ -361,6 +365,13 @@ pub(super) fn apply_server_moves(
                 player.modes = Default::default();
             }
             player.pos = pos;
+            if !first {
+                // `SetActiveMover` (`0x6006e0`) stops the outgoing mover (`0x619d50(0)`) and
+                // resets the incoming one with `0x619d50(1)`, which starts a fall from rest
+                // (`0x619da9` → `0x617b00` → `0x7c61c0`); the fall the reset above ended goes too.
+                super::mover::stop_reference_fall(player);
+                super::mover::start_fall_from_rest(player);
+            }
             player.active = true;
             let mut yaw = yaw;
             // 0x618b30: our create on a transport puts the mover in its frame, the deck-local
@@ -450,26 +461,30 @@ fn snap_near_teleport(player: &mut Player, cam_yaw: &mut f32, t: &TeleportMessag
     mark_world_reload(player, from, player.pos, now);
     player.face_yaw = t.orientation;
     *cam_yaw = t.orientation;
-    player.move_flags = 0;
     // `0x617e90` places the mover through `0x7c69a0`, whose `and 0xfbc07f00` (`0x7c69c2`) clears
     // the pitch-key bits and which zeroes the pitch (`0x7c69cc`).
+    teleport_fall(player);
+    player.move_flags = 0;
     player.pitch_keys = None;
     player.mover_pitch = 0.0;
     player.airborne_since = None; // a snap ends any jump arc (no phantom FALL_LAND)
     hold_until_resident(player, now);
     // Voids any self ride: `drive_self_ride` drops it rather than mirror the stale pose over this.
     player.ride_abort = true;
-    // `0x7c69a0`'s mask also clears swimming (`0x7c69c2`), and its `0x7c6290` ends a fall
-    // (`0x7c69d6`); the depth test enters the swim again where the water is deep enough.
+}
+
+/// The fall every teleport `0x617e90` applies, the ack's snap and the relayed `MSG_MOVE_TELEPORT`
+/// alike (`0x602f90` → `0x6186b0` → `0x617e90`): `0x7c69a0`'s mask clears swimming (`0x7c69c2`)
+/// and its `0x7c6290` ends a fall (`0x7c69d6`), then `0x7c61c0` (`0x617f58`) starts one from rest,
+/// refused only by root and 0x800. Armed here, not left to the mover's hold frame, which a ride
+/// still running this frame skips: a taxi ends in this snap onto its node, above the floor.
+fn teleport_fall(player: &mut Player) {
     player.swimming = false;
     super::mover::stop_reference_fall(player);
-    // Then `0x617e90` starts a fall from rest itself (`0x617f58` → `0x7c61c0`), whose refusal
-    // `0x203800` (`0x7c61d6`) finds only root and 0x800 left. Armed here, not left to the mover's
-    // hold frame, which a ride still running this frame skips: a taxi ends in this snap onto its
-    // node, above the floor.
-    if !player.modes.rooted {
-        super::mover::arm_reference_fall(player);
-    }
+    player.airborne_since = None;
+    player.vel_y = 0.0;
+    player.fall_far = false;
+    super::mover::start_fall_from_rest(player);
 }
 
 /// The teleport apply `0x617e90`'s reload, for every teleport that reaches it (the ack's snap and
@@ -531,7 +546,7 @@ fn apply_self_move(
     // Lift the merged modes into typed state, as `move_flags` is rebuilt every frame; the
     // reference's merge applies swimming too (`0x61a1af` → `0x61a230`). `.cheat fly` sends
     // SWIMMING with LEVITATING.
-    player.swimming = player.move_flags & move_flags::SWIMMING != 0;
+    super::swim::set_swimming(player, player.move_flags & move_flags::SWIMMING != 0);
     // The walk bit is lifted too, normally our own echoed back; else a server move would clear it
     // under a set latch, and the next frame would re-announce the gait.
     player.walking = player.move_flags & move_flags::WALK_MODE != 0;
@@ -611,13 +626,11 @@ fn apply_self_move(
     // `0x617e90`), so the body waits for it as the ack's snap does.
     let (from, to) = deck_local.unwrap_or((from, player.pos));
     let now = time.elapsed_secs();
-    if m.teleport && mark_world_reload(player, from, to, now) {
-        hold_until_resident(player, now);
-    } else if m.teleport && !now_falling && !player.swimming && !player.modes.rooted {
-        // A near teleport's arrival starts a fall from rest (`0x7c61e4` → `0x7c61c0`), which
-        // lands at once on a floor and is refused while swimming, rooted or already falling
-        // (`0x7c61d6`); a far one does so when the hold releases.
-        super::mover::start_reference_fall(player, 0.0, 0, player.pos.y);
+    if m.teleport {
+        if mark_world_reload(player, from, to, now) {
+            hold_until_resident(player, now);
+        }
+        teleport_fall(player);
     }
 }
 
@@ -1128,18 +1141,29 @@ mod self_teleport_tests {
 
     /// One bare self-addressed move from GM Island's dock, applied as the controller applies it.
     fn applied(to: [f32; 3], teleport: bool, detached: bool) -> Player {
+        applied_with(to, teleport, 0, |p| p.detached = detached)
+    }
+
+    /// [`applied`] with the move's flag word and the player set up by `setup` first.
+    fn applied_with(
+        to: [f32; 3],
+        teleport: bool,
+        flags: u32,
+        setup: impl FnOnce(&mut Player),
+    ) -> Player {
         let mut world = World::new();
         world.init_resource::<Time>();
-        world.insert_resource(Player {
+        let mut player = Player {
             active: true,
-            detached,
             pos: wow_to_bevy([16_222.0, 16_252.0, 12.5]),
             ..Default::default()
-        });
+        };
+        setup(&mut player);
+        world.insert_resource(player);
         let m = SelfMoveMessage {
             position: to,
             orientation: 0.0,
-            flags: 0,
+            flags,
             pitch: 0.0,
             fall_time: 0,
             jump: None,
@@ -1161,6 +1185,44 @@ mod self_teleport_tests {
             )
             .expect("runs");
         world.remove_resource::<Player>().expect("player")
+    }
+
+    /// The relayed teleport is `0x617e90`'s too (`0x602f90` → `0x6186b0` → `0x617e90`): swimming and
+    /// a fall are cleared first (`0x7c69c2`, `0x7c69d6`), so only root refuses its fall from rest.
+    #[test]
+    fn a_relayed_near_teleport_falls_from_rest_unless_rooted() {
+        use super::super::mover::FALLING_BIT;
+        let near = [16_222.0, 16_262.0, 12.5];
+        let from_rest = |p: &Player| {
+            !p.swimming
+                && p.ref_body.st.flags & FALLING_BIT != 0
+                && p.ref_body.st.fa0 == 0.0
+                && p.ref_body.st.f78 == 0
+        };
+        let swimmer = applied_with(near, true, move_flags::SWIMMING, |p| p.swimming = true);
+        assert!(from_rest(&swimmer), "a swimmer falls from rest");
+        let faller = applied_with(near, true, move_flags::FALLING, |p| {
+            super::super::mover::start_reference_fall(p, -12.0, 900, 40.0);
+        });
+        assert!(from_rest(&faller), "a running fall restarts from rest");
+        let rooted = applied_with(near, true, 0, |p| p.modes.rooted = true);
+        assert_eq!(rooted.ref_body.st.flags & FALLING_BIT, 0, "root refuses");
+    }
+
+    /// A server-authored move that clears SWIMMING (`.cheat fly off`) is StopSwim (`0x7c6e80`), so
+    /// an idle body starts a fall (`0x7c6e9a` → `0x7c61c0`) instead of hanging.
+    #[test]
+    fn a_server_cleared_swim_starts_a_fall() {
+        let p = applied_with([16_222.0, 16_252.0, 30.0], false, 0, |p| {
+            p.swimming = true;
+            p.modes.levitating = true;
+        });
+        assert!(!p.swimming);
+        assert_ne!(
+            p.ref_body.st.flags & super::super::mover::FALLING_BIT,
+            0,
+            "the swim's end falls"
+        );
     }
 
     /// Our own mover's `MSG_MOVE_TELEPORT` reaches the teleport apply `0x617e90` (`0x6186ee`,
@@ -1355,8 +1417,10 @@ mod claim_tests {
             world.init_resource::<Messages<KnockBackMessage>>();
             world.init_resource::<Messages<SelfMoveMessage>>();
             world.init_resource::<Messages<ClientControlMessage>>();
+            world.init_resource::<SelfPose>();
             let system = world.register_system(
                 |time: Res<Time>,
+                 pose: Res<SelfPose>,
                  mut commands: Commands,
                  mut player: ResMut<Player>,
                  mut lock: ResMut<MoverLock>,
@@ -1394,7 +1458,7 @@ mod claim_tests {
                         &mut claim,
                         Some(ME),
                         &transports,
-                        None,
+                        pose.0,
                         None,
                     );
                 },
@@ -1420,6 +1484,50 @@ mod claim_tests {
                     _ => None,
                 })
                 .collect()
+        }
+    }
+
+    /// Our body's server pose, which the control path seizes on a mover change.
+    #[derive(Resource, Default)]
+    struct SelfPose(Option<(Vec3, f32)>);
+
+    /// `SetActiveMover` (`0x6006e0`) resets the incoming mover with `0x619d50(1)`, whose
+    /// `0x617b00` starts a fall from rest (`0x619da9` → `0x7c61c0`): a possession and its end each
+    /// leave the body falling, to land where the world has a floor.
+    #[test]
+    fn a_possession_and_its_end_each_start_a_fall() {
+        use super::super::mover::FALLING_BIT;
+        let mut rounds = Rounds::new();
+        rounds
+            .world
+            .insert_resource(SelfPose(Some((Vec3::new(1.0, 20.0, 2.0), 0.0))));
+        rounds.world.resource_mut::<Player>().active = true;
+        let falls = |rounds: &mut Rounds, update: (u64, bool)| {
+            rounds.world.resource_mut::<Player>().ref_body.st.flags = 0;
+            rounds.claims(&[update]);
+            let p = rounds.world.resource::<Player>();
+            p.ref_body.st.flags & FALLING_BIT != 0 && p.ref_body.st.fa0 == 0.0
+        };
+        assert!(falls(&mut rounds, (CREATURE, true)), "the possession");
+        assert!(falls(&mut rounds, (ME, true)), "its end");
+    }
+
+    /// The hover's end starts a fall (`0x61a620` → `0x7c61c0` at `0x61a637`), as the water walk's
+    /// does (`0x61a430` → `0x7c61c0` at `0x61a467`).
+    #[test]
+    fn a_hover_or_water_walk_revoke_starts_a_fall() {
+        use super::super::mover::FALLING_BIT;
+        for mode in [MoveMode::Hover, MoveMode::WaterWalk] {
+            let mut rounds = Rounds::new();
+            rounds.world.write_message(MoveModeMessage {
+                guid: ME,
+                counter: 0,
+                mode,
+                apply: false,
+            });
+            rounds.claims(&[]);
+            let flags = rounds.world.resource::<Player>().ref_body.st.flags;
+            assert_ne!(flags & FALLING_BIT, 0, "{mode:?}'s end falls");
         }
     }
 

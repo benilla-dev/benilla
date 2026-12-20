@@ -110,6 +110,14 @@ pub(super) fn update_swimming(player: &mut Player, surface_y: Option<f32>, now: 
     player.swimming
 }
 
+/// The swim latch set from outside the depth test, a server-authored move's merge: a clear is
+/// StopSwim (`0x7c6e80`) as the depth test's is, its fall start included.
+pub(super) fn set_swimming(player: &mut Player, swimming: bool) {
+    let was = player.swimming;
+    player.swimming = swimming;
+    stop_pitch(player, was);
+}
+
 /// A depth-driven stop zeroes the mover pitch, which water walking reads on land, and starts a
 /// fall: StopSwim `0x7c6e80` (via `0x6031eb` → `0x60dff0` → `0x61a070`) is the pitch's only
 /// zeroing writer. A breach keeps its aim, as `CMovement::Jump` (`0x7c6230`) clears SWIMMING
@@ -120,11 +128,9 @@ fn stop_pitch(player: &mut Player, was: bool) {
         // `0x7c6e80`'s `and 0xffdfff3f` clears the pitch bits with SWIMMING, sending nothing.
         player.pitch_keys = None;
         player.ref_body.st.flags &= !0x0020_0000;
-        // Then it starts a fall (`0x7c6e9a` → `0x7c61c0`), refused while falling or rooted
-        // (`0x7c61d6`): a body the water leaves above a floor falls onto it.
-        if !player.modes.rooted && player.ref_body.st.flags & super::mover::FALLING_BIT == 0 {
-            super::mover::arm_reference_fall(player);
-        }
+        // Then it starts a fall (`0x7c6e9a` → `0x7c61c0`): a body the water leaves above a floor
+        // falls onto it.
+        super::mover::start_fall_from_rest(player);
     }
 }
 
@@ -328,7 +334,13 @@ pub(super) fn breach_step(
         drop: -player.vel_y * time.delta_secs(),
     };
     let travel = player.horiz_vel * time.delta_secs();
-    if !super::edge::may_resolve(world, player.pos, travel, sweep, player.collision_body) {
+    if !super::edge::may_resolve(
+        world,
+        player.pos,
+        travel,
+        sweep,
+        super::mover::swept_body(player),
+    ) {
         return Outcome {
             held: false,
             grounded: false,
@@ -524,7 +536,7 @@ pub(super) fn drive_step(
             player.pos,
             stroke * time.delta_secs(),
             super::edge::Sweep::Swim,
-            player.collision_body,
+            super::mover::swept_body(player),
         )
     {
         player.vel_y = 0.0;
