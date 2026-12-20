@@ -859,8 +859,7 @@ pub(crate) struct GroundedStep {
     pub(crate) center: Vec3,
     /// The walkable floor's collider the snap settled onto; `None` keeps what the caller believed.
     pub(crate) ground: Option<Entity>,
-    /// The height (yd) this frame's pop or cone ride gained. Read by this walk's own tests: the
-    /// player mover, which consumed it, resolves through the reference layer now.
+    /// The height (yd) this frame's pop or cone ride gained; only this walk's own tests read it.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) climb: Option<f32>,
     /// On a certified steep contact, the reference's `0x4000000`: riding a cone up, or following a
@@ -1335,10 +1334,9 @@ pub(crate) fn step_up(
 #[cfg(test)]
 mod tests {
 
-    /// The capsule walk's old wedge-rest thresholds, which its descent must stay clear of: a
-    /// frame stalls under 15% of gravity's intended drop while falling faster than 1 yd/s, and
-    /// three such frames read as resting wedged. The player mover no longer has a wedge rest; the
-    /// remote mover's capsule descent is still held to it.
+    /// The wedge-rest thresholds the remote mover's capsule descent must stay clear of: a frame
+    /// stalls under 15% of gravity's intended drop while falling faster than 1 yd/s, and three
+    /// such frames read as resting wedged.
     const WEDGE_STILL_FRAMES: u8 = 3;
     const WEDGE_STALL_RATIO: f32 = 0.15;
     const WEDGE_MIN_FALL: f32 = 1.0;

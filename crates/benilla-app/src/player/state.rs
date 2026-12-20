@@ -32,8 +32,8 @@ pub(super) const STATIONARY_CHASE_RATE: f32 = 8.0;
 
 // ── Character controller ─────────────────────────────────────────────────────────
 
-/// Capsule radius (yd), the `CMovement` ctor's placeholder 1/3. The reference overwrites it per
-/// model from `CreatureModelData` (`0x6174b0`: human male 0.30555, female 0.20835); not built here.
+/// Capsule radius (yd), the `CMovement` ctor's placeholder 1/3, the remote movers' capsule. The
+/// player's reference body takes its model's half-width ([`crate::entities::CollisionBody`]).
 pub(crate) const CAPSULE_RADIUS: f32 = 1.0 / 3.0;
 /// Capsule total height (yd), one for every body: the swept shape and the head and feet offsets.
 /// Numerically [`DEFAULT_COLLISION_HEIGHT`], but a unit's depth lines use its per-model

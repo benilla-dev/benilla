@@ -897,8 +897,8 @@ pub(super) fn control(
             // jump, and streams as a normal jump.
             swim::breach_step(&mut player, &time, &collide)
         } else if swimming {
-            // A swimmer is not falling (the swim bit and FALLING exclude each other, `0x7c61f0`):
-            // the reference body's fall ends where the water takes the body.
+            // A swimmer is not falling: `StartSwimming` (`0x7c6e50`) ends the fall (`0x7c6290`)
+            // where the water takes the body.
             mover::stop_reference_fall(&mut player);
             // One swimming frame; it also picks the presented pitch, levelled at the surface cap.
             let frame = swim::drive_step(
