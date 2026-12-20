@@ -87,6 +87,19 @@ pub(super) fn step(
         TERMINAL_VELOCITY
     };
 
+    // Stopping on steep support starts a fall: StopMove and StopStrafe clear 0x4000000 and call
+    // `0x7c61c0` (`0x7c6bbd`-`0x7c6bce`, `0x7c6d4d`-`0x7c6d5e`). The body's direction bit is the
+    // last resolved frame's motion.
+    if !moving
+        && player.ref_body.st.flags & 0xf != 0
+        && player.ref_body.st.flags & STEEP_SUPPORT_BIT != 0
+    {
+        player.ref_body.st.flags &= !(STEEP_SUPPORT_BIT | 0xf);
+        player.steep_support = false;
+        if start_fall_from_rest(player) {
+            player.rest = None;
+        }
+    }
     // No direction or fall bit (`0x200f`): the substep loop resolves nothing (`0x634100`), so a
     // body standing where its last step left it neither collides, classifies nor starts a fall.
     // `SetPitch` aimed under the water-walk floor starts that fall itself (`0x7c6f70`).
@@ -1907,6 +1920,33 @@ mod tests {
             })
             .unwrap();
         assert!(y.abs() < 0.01, "the body falls onto the floor: y {y}");
+    }
+
+    /// StopMove and StopStrafe clear 0x4000000 and start a fall (`0x7c6bbd`-`0x7c6bce`,
+    /// `0x7c6d4d`-`0x7c6d5e`): a body that stops on steep support falls. One that was not moving
+    /// runs neither.
+    #[test]
+    fn a_body_stopping_on_steep_support_falls() {
+        let settled = |flags: u32| {
+            world_from_profile(&[(-20.0, 0.0), (20.0, 0.0)])
+                .world_mut()
+                .run_system_once(move |world: benilla_world::collision::WorldCollision| {
+                    let mut player = standing(Player {
+                        pos: Vec3::new(0.0, 2.0, 0.0),
+                        ..Default::default()
+                    });
+                    player.ref_body.st.flags = flags;
+                    for _ in 0..90 {
+                        frame(&world, &mut player, Vec3::ZERO, false);
+                    }
+                    player.pos.y
+                })
+                .unwrap()
+        };
+        let stopped = settled(STEEP_SUPPORT_BIT | 0x1);
+        assert!(stopped.abs() < 0.01, "the stop falls: y {stopped}");
+        let still = settled(STEEP_SUPPORT_BIT);
+        assert!((still - 2.0).abs() < 1e-4, "no stop, no fall: y {still}");
     }
 
     /// `0x7c61c0` refuses on `0x203800` (`0x7c61d6`): 0x800 as well as swim, fall and root.
