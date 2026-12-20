@@ -110,14 +110,21 @@ pub(super) fn update_swimming(player: &mut Player, surface_y: Option<f32>, now: 
     player.swimming
 }
 
-/// A depth-driven stop zeroes the mover pitch, which water walking reads on land: StopSwim
-/// `0x7c6e80` (via `0x6031eb` → `0x60dff0` → `0x61a070`) is the pitch's only zeroing writer. A
-/// breach keeps its aim, as `CMovement::Jump` (`0x7c6230`) clears SWIMMING through `0x7c61f0`.
+/// A depth-driven stop zeroes the mover pitch, which water walking reads on land, and starts a
+/// fall: StopSwim `0x7c6e80` (via `0x6031eb` → `0x60dff0` → `0x61a070`) is the pitch's only
+/// zeroing writer. A breach keeps its aim, as `CMovement::Jump` (`0x7c6230`) clears SWIMMING
+/// through `0x7c61f0`.
 fn stop_pitch(player: &mut Player, was: bool) {
     if was && !player.swimming {
         player.mover_pitch = 0.0;
         // `0x7c6e80`'s `and 0xffdfff3f` clears the pitch bits with SWIMMING, sending nothing.
         player.pitch_keys = None;
+        player.ref_body.st.flags &= !0x0020_0000;
+        // Then it starts a fall (`0x7c6e9a` → `0x7c61c0`), refused while falling or rooted
+        // (`0x7c61d6`): a body the water leaves above a floor falls onto it.
+        if !player.modes.rooted && player.ref_body.st.flags & super::mover::FALLING_BIT == 0 {
+            super::mover::arm_reference_fall(player);
+        }
     }
 }
 

@@ -1871,6 +1871,30 @@ mod tests {
         );
     }
 
+    /// A swim's end starts a fall (`0x7c6e80` → `0x7c61c0` at `0x7c6e9a`): an idle body the water
+    /// leaves above a floor falls onto it instead of hanging.
+    #[test]
+    fn an_idle_body_the_water_leaves_falls_to_the_floor() {
+        let y = world_from_profile(&[(-20.0, 0.0), (20.0, 0.0)])
+            .world_mut()
+            .run_system_once(|world: benilla_world::collision::WorldCollision| {
+                let mut player = standing(Player {
+                    pos: Vec3::new(0.0, 2.0, 0.0),
+                    swimming: true,
+                    ..Default::default()
+                });
+                // The stroke left the reference body swimming.
+                player.ref_body.st.flags = SWIMMING_BIT;
+                assert!(!super::super::swim::update_swimming(&mut player, None, 0.0));
+                for _ in 0..90 {
+                    frame(&world, &mut player, Vec3::ZERO, false);
+                }
+                player.pos.y
+            })
+            .unwrap();
+        assert!(y.abs() < 0.01, "the body falls onto the floor: y {y}");
+    }
+
     #[test]
     fn a_landing_a_wall_slowed_walks_on_for_the_frames_rest() {
         // A body landing aslant against the wall: the airborne step takes speed off `+0x84`
