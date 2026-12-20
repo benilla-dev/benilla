@@ -650,9 +650,9 @@ pub(super) fn resolve_swim(
 /// current speed `+0x84` (a landing, a wall met in the air, a fall restarted at rest), has resolved
 /// only part of `ms`, and the caller runs the time left again on the displacement the mover's new
 /// state gives (`0x7c5360`). A falling body flies its locked heading at the speed left; a standing
-/// one takes its current speed again (`0x7c5c20(0)`) and walks at `walk()`, the velocity its
-/// direction bits give (WoW x and y, yd/s), or stands when that is zero. The passes' answers are
-/// summed; the ground record is the last pass's.
+/// one walks at [`benilla_collision::assemble::Body::walk`], the velocity its direction bits give,
+/// whose speed a landing's `0x7c5c20(0)` stored, or stands when that is zero. The passes' answers
+/// are summed; the ground record is the last pass's.
 ///
 /// Deviation: at most [`MAX_PASSES`] passes, where the reference repeats until the time is spent,
 /// because a body whose speed changed on every pass without using time would hold the frame for
@@ -662,7 +662,6 @@ fn resolve_passes(
     q: &mut ReferenceWorld<'_, '_, '_>,
     mut disp: [f32; 3],
     ms: i32,
-    mut walk: impl FnMut() -> [f32; 2],
 ) -> benilla_collision::assemble::Resolution {
     let mut buf = Vec::new();
     let mut out = benilla_collision::assemble::Resolution::default();
@@ -697,7 +696,7 @@ fn resolve_passes(
             let v = body.st.f84;
             disp = [body.st.f68 * v * secs, body.st.f6c * v * secs, 0.0];
         } else {
-            let [x, y] = walk();
+            let [x, y] = body.walk;
             let speed = x.hypot(y);
             body.st.flags &= !0xf;
             if speed == 0.0 {
@@ -805,7 +804,8 @@ pub(super) fn resolve_reference(
         water: water_floor,
     };
     let walk = bevy_to_wow(Vec3::new(walk.x, 0.0, walk.z));
-    let r = resolve_passes(body, &mut q, disp, ms, || [walk[0], walk[1]]);
+    body.walk = [walk[0], walk[1]];
+    let r = resolve_passes(body, &mut q, disp, ms);
     player.pos = wow_to_bevy(body.st.pos);
     let ground = r
         .ground_record
@@ -1951,7 +1951,8 @@ mod tests {
                     facets: Default::default(),
                     water: None,
                 };
-                let whole = resolve_passes(&mut all, &mut q, disp, MS, || keys);
+                all.walk = keys;
+                let whole = resolve_passes(&mut all, &mut q, disp, MS);
                 (
                     (first.ms, first.speed_changed, travel(&one)),
                     (whole.ms, travel(&all)),
