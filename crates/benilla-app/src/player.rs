@@ -543,20 +543,23 @@ impl Plugin for PlayerPlugin {
     }
 }
 
+/// The driven body's size and, once streamed, its descriptor and kind.
+type MoverBodyRow = (
+    &'static crate::entities::CollisionHeight,
+    Option<&'static crate::entities::CollisionBody>,
+    Option<(
+        &'static crate::net::ObjectStore,
+        &'static crate::net::NetEntity,
+    )>,
+);
+
 /// Mirror the driven body's [`crate::entities::CollisionHeight`] onto [`Player`], whose swim depth
 /// lines are fractions of it, with the unit facts its `CMovement` reads: whether a player drives
 /// it (`0x5fa550`) and whether it is a ghost player (`0x631648`). Continuous, since a worldport
 /// re-streams the body, a possession swaps it, and fear, charm or death change its fields.
 fn mirror_mover_collision_height(
     mut player: ResMut<Player>,
-    mover: Query<
-        (
-            &crate::entities::CollisionHeight,
-            Option<&crate::entities::CollisionBody>,
-            Option<(&crate::net::ObjectStore, &crate::net::NetEntity)>,
-        ),
-        With<Embodied>,
-    >,
+    mover: Query<MoverBodyRow, With<Embodied>>,
     units: Query<(&crate::net::ObjectStore, &crate::net::NetEntity)>,
     guids: Option<Res<crate::net::GuidIndex>>,
 ) {
