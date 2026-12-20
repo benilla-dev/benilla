@@ -398,9 +398,9 @@ pub fn resolve(
                     row,
                 }
             };
-            // `0x61ab20`'s answer only decides whether the loop's closing re-anchor runs
-            // (`0x635a7d`), and the layer keeps no anchor; the deferred direction presses it
-            // applies are the caller's held keys, [`Body::walk`].
+            // A nonzero `0x61ab20` returns at once (`0x635a84`), past everything after it, the
+            // closing re-anchor (`0x635ae8`) included; the deferred direction presses it applies
+            // are the caller's held keys, [`Body::walk`].
             let mut seam = IntegSeam::default();
             let a = fall_mode_resolve(
                 &mut body.st,

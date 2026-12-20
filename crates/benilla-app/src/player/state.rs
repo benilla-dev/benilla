@@ -475,8 +475,8 @@ pub(crate) struct Player {
     /// [`crate::entities::CollisionBody`]: the reference mover's volume.
     pub(crate) collision_body: crate::entities::CollisionBody,
     /// `0x5fa550` is false for the driven unit: fear, confusion, a charm or the server drives it,
-    /// not a player. That leg gives the mover step height 2.0 (`0x617430`), the class word
-    /// 0x102111 (`0x631608`) and the cos 80° floor (`0x636fa1`).
+    /// not a player. That leg gives the mover step height 2.0 (`0x617430`) and the class word
+    /// 0x102111 (`0x631608`); the hover climb (`0x636fa1`) also reads it for its cos 80° floor.
     pub(crate) not_player_driven: bool,
     /// The driven unit is a ghost player (`0x631648`-`0x631658`): its class word gains
     /// [`benilla_world::collision::WorldCollision::GHOST_CLASS`], under which doors drop out.
