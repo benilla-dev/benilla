@@ -197,10 +197,15 @@ pub(super) fn drive_self_ride(
             player.vel_y = 0.0;
             player.horiz_vel = Vec3::ZERO;
             // A flying spline's end starts a fall from rest: `0x61a820` stops the mover at the
-            // spline's end (`0x7c6c00`), which ends the spline and, for its flag 0x200, jumps to
-            // `0x7c61c0`; that refuses while swimming or rooted (`0x7c61d6`). A taxi lands this
-            // way on the floor under its node. A ground path's end stands where it is.
-            if !player.ride_grounded && !player.swimming && !player.modes.rooted {
+            // spline's end (`0x7c6c00`), which marks the spline ended and, for its flag 0x200,
+            // jumps to `0x7c61c0`; that refuses while swimming, falling or rooted (`0x203800`,
+            // `0x7c61d6`). A taxi lands this way on the floor under its node. A ground path's end
+            // stands where it is.
+            if !player.ride_grounded
+                && !player.swimming
+                && !player.modes.rooted
+                && player.ref_body.st.flags & super::mover::FALLING_BIT == 0
+            {
                 super::mover::arm_reference_fall(&mut player);
             }
             // The newest spline id: a cut-short ride ended in a fresh stop spline, and vmangos
@@ -525,5 +530,28 @@ mod tests {
                 assert_eq!(player.ref_body.st.fa0, 0.0, "from rest");
             }
         }
+    }
+
+    /// `0x7c61c0`'s refusal at a flying spline's end is its whole `0x203800` (`0x7c61d6`): a body
+    /// already falling keeps its fall, not restarted from rest.
+    #[test]
+    fn a_flying_rides_end_keeps_a_fall_already_running() {
+        let (mut app, entity, _rx) = ride_app();
+        app.world_mut()
+            .entity_mut(entity)
+            .get_mut::<Spline>()
+            .unwrap()
+            .grounded = false;
+        app.update(); // riding
+        {
+            let mut player = app.world_mut().resource_mut::<Player>();
+            player.ref_body.st.flags |= super::super::mover::FALLING_BIT;
+            player.ref_body.st.fa0 = 5.0;
+            player.ref_body.st.f78 = 700;
+        }
+        app.world_mut().entity_mut(entity).remove::<Spline>();
+        app.update(); // the ride-end edge
+        let st = &app.world().resource::<Player>().ref_body.st;
+        assert_eq!((st.fa0, st.f78), (5.0, 700), "the running fall is kept");
     }
 }
