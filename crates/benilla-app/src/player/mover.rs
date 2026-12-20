@@ -87,19 +87,6 @@ pub(super) fn step(
         TERMINAL_VELOCITY
     };
 
-    // Stopping on steep support starts a fall: StopMove and StopStrafe clear 0x4000000 and call
-    // `0x7c61c0` (`0x7c6bbd`-`0x7c6bce`, `0x7c6d4d`-`0x7c6d5e`). The body's direction bit is the
-    // last resolved frame's motion.
-    if !moving
-        && player.ref_body.st.flags & 0xf != 0
-        && player.ref_body.st.flags & STEEP_SUPPORT_BIT != 0
-    {
-        player.ref_body.st.flags &= !(STEEP_SUPPORT_BIT | 0xf);
-        player.steep_support = false;
-        if start_fall_from_rest(player) {
-            player.rest = None;
-        }
-    }
     // No direction or fall bit (`0x200f`): the substep loop resolves nothing (`0x634100`), so a
     // body standing where its last step left it neither collides, classifies nor starts a fall.
     // `SetPitch` aimed under the water-walk floor starts that fall itself (`0x7c6f70`).
@@ -550,6 +537,31 @@ pub(super) fn start_fall_from_rest(player: &mut Player) -> bool {
         arm_reference_fall(player);
     }
     !refused
+}
+
+/// StopMove (`0x7c6ba0`) and StopStrafe (`0x7c6d30`) for the axes released from `prev` to `now`,
+/// each on its own: with steep support they clear it and start a fall (`0x7c6bbd`-`0x7c6bce`,
+/// `0x7c6d4d`-`0x7c6d5e`), and a stop that leaves the body falling keeps its bits and returns 0,
+/// so it sends no stop (`0x7c6bd6`-`0x7c6be8`, `0x7c6d66`-`0x7c6d78`); the landing applies it
+/// (`0x61ab2d`, `0x61ab3d`). The word to send instead: `now` with such an axis's bits and FALLING.
+pub(super) fn stop_released_axes(player: &mut Player, prev: u32, now: u32) -> u32 {
+    use crate::creature_anim::move_flags as f;
+    let mut word = now;
+    for axis in [f::FORWARD | f::BACKWARD, f::STRAFE_LEFT | f::STRAFE_RIGHT] {
+        let released = prev & axis != 0 && now & axis == 0;
+        if !released || player.ref_body.st.flags & STEEP_SUPPORT_BIT == 0 {
+            continue;
+        }
+        player.ref_body.st.flags &= !STEEP_SUPPORT_BIT;
+        player.steep_support = false;
+        if start_fall_from_rest(player) {
+            player.rest = None;
+        }
+        if player.ref_body.st.flags & FALLING_BIT != 0 {
+            word |= prev & axis | f::FALLING;
+        }
+    }
+    word
 }
 
 /// The body the swept-box gate grows by: the step height `0x633c8c` asks of `0x617430`, `+0xb8`
@@ -1368,6 +1380,7 @@ pub(crate) fn step_up(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::creature_anim::move_flags::FORWARD;
     use crate::player::state::STEP_UP_ADVANCE;
     use crate::player::AIR_NUDGE_SPEED;
     use crate::player::CAPSULE_RADIUS;
@@ -1923,11 +1936,12 @@ mod tests {
     }
 
     /// StopMove and StopStrafe clear 0x4000000 and start a fall (`0x7c6bbd`-`0x7c6bce`,
-    /// `0x7c6d4d`-`0x7c6d5e`): a body that stops on steep support falls. One that was not moving
-    /// runs neither.
+    /// `0x7c6d4d`-`0x7c6d5e`): a body that stops either axis on steep support falls. One that
+    /// releases nothing runs neither.
     #[test]
     fn a_body_stopping_on_steep_support_falls() {
-        let settled = |flags: u32| {
+        use crate::creature_anim::move_flags as f;
+        let settled = |flags: u32, release: u32| {
             world_from_profile(&[(-20.0, 0.0), (20.0, 0.0)])
                 .world_mut()
                 .run_system_once(move |world: benilla_world::collision::WorldCollision| {
@@ -1936,6 +1950,7 @@ mod tests {
                         ..Default::default()
                     });
                     player.ref_body.st.flags = flags;
+                    stop_released_axes(&mut player, release, 0);
                     for _ in 0..90 {
                         frame(&world, &mut player, Vec3::ZERO, false);
                     }
@@ -1943,9 +1958,11 @@ mod tests {
                 })
                 .unwrap()
         };
-        let stopped = settled(STEEP_SUPPORT_BIT | 0x1);
+        let stopped = settled(STEEP_SUPPORT_BIT | 0x1, f::FORWARD);
         assert!(stopped.abs() < 0.01, "the stop falls: y {stopped}");
-        let still = settled(STEEP_SUPPORT_BIT);
+        let strafe = settled(STEEP_SUPPORT_BIT | 0x1, f::STRAFE_LEFT);
+        assert!(strafe.abs() < 0.01, "the strafe stop falls: y {strafe}");
+        let still = settled(STEEP_SUPPORT_BIT | 0x1, 0);
         assert!((still - 2.0).abs() < 1e-4, "no stop, no fall: y {still}");
     }
 
@@ -2132,12 +2149,15 @@ mod tests {
     fn a_body_stopped_anywhere_on_the_auction_house_stairs_stands_there() {
         // Stopped after every frame count of the climb, the body stands where it stopped: the
         // substep loop runs only for a direction or fall bit (`0x634100`), so nothing re-classifies
-        // a stopped body's support, and only a stop on steep support starts a fall.
+        // a stopped body's support. Only a stop on steep support falls (`0x7c6bce` → `0x7c61c0`):
+        // the exe's `0x634040` over the same facets leaves 0x4000001 after 24 and 25 frames, and
+        // drops the body 0.066 yd and 0.2495 yd (to z 94.5865) onto the step below.
+        const FALLS: [(usize, f32); 2] = [(24, 0.066), (25, 0.2495)];
         let Some(mut world) = world_from_wmo("Azeroth", "stormwind.wmo", -8807.0, 652.0, 12.0)
         else {
             return;
         };
-        let moved = world
+        let (moved, falls) = world
             .world_mut()
             .run_system_once(|world: benilla_world::collision::WorldCollision| {
                 use benilla_assets::coords::wow_to_bevy;
@@ -2145,15 +2165,21 @@ mod tests {
                 time.advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
                 let dir = wow_to_bevy([0.0, 1.0, 0.0]);
                 let mut moved = Vec::new();
+                let mut falls = Vec::new();
                 for walk in 1..60 {
                     let mut player = standing(Player {
                         pos: wow_to_bevy([-8807.8, 648.0, 94.42]),
                         ..Default::default()
                     });
-                    let mut stopped = None;
-                    let mut steep = false;
+                    let mut at_stop = Vec3::ZERO;
+                    let mut stood = None;
+                    let mut fell = false;
                     for i in 0..walk + 20 {
                         let moving = i < walk;
+                        if i == walk {
+                            at_stop = player.pos;
+                            stop_released_axes(&mut player, FORWARD, 0);
+                        }
                         let out = step(
                             &mut player,
                             &time,
@@ -2167,44 +2193,50 @@ mod tests {
                             None,
                             AIR_NUDGE_SPEED,
                         );
-                        if i == walk {
-                            stopped = Some(player.pos);
-                        }
-                        if i == walk - 1 {
-                            steep = player.ref_body.st.flags & STEEP_SUPPORT_BIT != 0;
-                        }
-                        // A stop on steep support falls (`0x7c6bce` → `0x7c61c0`) onto the
-                        // step below, a riser of under 0.3 yd; it must land and then stand.
-                        if steep && i > walk && i <= walk + 10 {
-                            let from = stopped.expect("stopped");
-                            if out.grounded {
-                                if from.y - player.pos.y > 0.3 || player.pos.y > from.y {
-                                    moved.push((walk, i, out.grounded, stopped, player.pos));
-                                    break;
-                                }
-                                steep = false;
-                                stopped = Some(player.pos);
-                            }
+                        if i < walk {
                             continue;
                         }
-                        if i > walk && (!out.grounded || Some(player.pos) != stopped) {
-                            moved.push((walk, i, out.grounded, stopped, player.pos));
-                            break;
+                        if !out.grounded {
+                            fell = true;
+                            continue;
+                        }
+                        match stood {
+                            None => stood = Some(player.pos),
+                            Some(at) if at != player.pos => {
+                                moved.push((walk, i, at, player.pos));
+                                break;
+                            }
+                            _ => {}
                         }
                     }
+                    let end = stood.unwrap_or(player.pos);
+                    if fell {
+                        falls.push((walk, at_stop.y - end.y));
+                    } else if end != at_stop {
+                        moved.push((walk, walk, at_stop, end));
+                    }
                 }
-                moved
+                (moved, falls)
             })
             .unwrap();
         assert!(moved.is_empty(), "stopped bodies that moved: {moved:?}");
+        assert!(
+            falls.len() == FALLS.len()
+                && falls
+                    .iter()
+                    .zip(FALLS)
+                    .all(|(&(w, d), (ew, ed))| w == ew && (d - ed).abs() < 0.005),
+            "the stops that fall, and their drops: {falls:?}"
+        );
     }
 
     /// The same stairs taken in taps, the reporter's "pressing forward a bit": the taps climb onto
     /// the porch floor (z 96.2), and leave the ground only where the reference does. The exe's own
     /// `0x634040`, run over these passes on the same facets, starts a fall at the porch's handrail
     /// post, a 79° face from z 96.18 to 97.21 at (-8807.8, 661.7): the body rides partway up it,
-    /// finds no walkable support and drops back onto the porch. A tap that ends on steep support
-    /// falls too, as StopMove does (`0x7c6bce` → `0x7c61c0`), and lands on the step below.
+    /// finds no walkable support and drops back onto the porch, at z 96.199. The tap that ends on
+    /// steep support at frame 124 falls too, as StopMove does (`0x7c6bce` → `0x7c61c0`), 0.066 yd
+    /// onto the step below, as the exe's.
     #[test]
     fn short_presses_up_the_auction_house_stairs_leave_the_ground_only_where_the_reference_does() {
         const POST: [f32; 2] = [-8807.45, 661.45];
@@ -2228,6 +2260,9 @@ mod tests {
                 (0..24 * 30)
                     .map(|i| {
                         let moving = i % 24 < 4;
+                        if i % 24 == 4 {
+                            stop_released_axes(&mut player, FORWARD, 0);
+                        }
                         let out = step(
                             &mut player,
                             &time,
@@ -2247,34 +2282,37 @@ mod tests {
                     .collect::<Vec<_>>()
             })
             .unwrap();
-        let mut stray = Vec::new();
+        // Each fall: its first airborne frame, its drop to the landing, the landing's z.
+        let mut falls = Vec::new();
         let mut i = 1;
         while i < rows.len() {
             if rows[i].1 || !rows[i - 1].1 {
                 i += 1;
                 continue;
             }
-            let (_, _, from, before) = rows[i - 1];
-            let Some(land) = (i..rows.len()).find(|&j| rows[j].1) else {
-                stray.push((i, from, None));
-                break;
-            };
+            let from = rows[i - 1].2;
+            let land = (i..rows.len())
+                .find(|&j| rows[j].1)
+                .unwrap_or(rows.len() - 1);
             let to = rows[land].2;
-            let at_post = (from[0] - POST[0]).hypot(from[1] - POST[1]) < 1.0;
-            let steep_stop = !rows[i].0 && before & STEEP_SUPPORT_BIT != 0;
-            let lands = if at_post {
-                (to[2] - PORCH).abs() < 0.05
-            } else {
-                to[2] <= from[2] && from[2] - to[2] < 0.1
-            };
-            if !(at_post || steep_stop) || !lands {
-                stray.push((i, from, Some(to)));
-            }
+            falls.push((i, from, rows[i - 1].3, rows[i].0, from[2] - to[2], to[2]));
             i = land + 1;
         }
+        // The steep-support stop at frame 124 and the post at 697, as the exe's.
+        let [stop, post] = falls.as_slice() else {
+            panic!("two falls, the stop's and the post's: {falls:?}");
+        };
         assert!(
-            stray.is_empty(),
-            "falls the reference does not start: {stray:?}"
+            stop.0 == 124
+                && stop.2 & STEEP_SUPPORT_BIT != 0
+                && !stop.3
+                && (stop.4 - 0.066).abs() < 0.005,
+            "the steep stop drops 0.066 yd: {stop:?}"
+        );
+        assert!(
+            (post.1[0] - POST[0]).hypot(post.1[1] - POST[1]) < 1.0
+                && (post.5 - 96.199).abs() < 0.005,
+            "the post's fall lands on the porch at z 96.199: {post:?}"
         );
         let end = rows.last().unwrap().2;
         assert!(
