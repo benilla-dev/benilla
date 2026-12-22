@@ -1802,6 +1802,9 @@ fn flush_queued(
             }
             rm.wow_pos = mv.position;
             rm.orientation = mv.orientation;
+            // The teleport's apply restarts the fall from the new pose (`0x617e90`), so the kept
+            // body and its old arc go.
+            rm.body = None;
         }
         _ => {}
     }
@@ -3405,6 +3408,44 @@ mod tests {
                 fired_at_ms: None,
                 body: None,
             }
+        }
+
+        /// A relayed teleport the path start flushes drops the kept falling body with the arc it
+        /// carried (`0x617e90` restarts the fall from the new pose).
+        #[test]
+        fn a_flushed_teleport_drops_the_kept_body() {
+            let mut falling = remote_walking_forward();
+            let mut body = benilla_collision::assemble::Body::default();
+            body.st.flags = crate::creature_anim::move_flags::FALLING;
+            falling.body = Some(crate::net::motion::RemoteBody {
+                body,
+                carry_ms: 0.5,
+            });
+            let (mut w, e) = world_with_unit(Some(falling));
+            let dest = [20.0, 5.0, 3.0];
+            w.run_system_once(
+                move |mut commands: Commands, mut q: Query<&mut RemoteMotion>| {
+                    let mv = crate::net::motion::RelayMove {
+                        wire_ms: 0,
+                        position: dest,
+                        orientation: 1.0,
+                        flags: 0,
+                        pitch: 0.0,
+                        fall_time: 0,
+                        jump: None,
+                        transport: None,
+                        verb: benilla_protocol::RelayVerb::Teleport,
+                    };
+                    flush_queued(e, &mv, &mut q.get_mut(e).unwrap(), &mut commands);
+                },
+            )
+            .unwrap();
+            let rm = w.get::<RemoteMotion>(e).unwrap();
+            assert_eq!(rm.wow_pos, dest);
+            assert_eq!(
+                rm.body, None,
+                "the next step builds its body at the new pose"
+            );
         }
 
         /// Runs one grant and flushes its commands.
