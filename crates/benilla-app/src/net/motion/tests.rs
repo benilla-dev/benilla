@@ -135,6 +135,7 @@ fn motion(flags: u32, orientation: f32) -> RemoteMotion {
         last_apply_ms: 0.0,
         last_apply_pos: [0.0, 0.0, 0.0],
         fired_at_ms: None,
+        body: None,
     }
 }
 
@@ -1161,7 +1162,11 @@ fn a_flag_still_remote_is_left_where_the_wire_put_it() {
         .get_mut::<RemoteMotion>()
         .unwrap()
         .flags = move_flags::FORWARD;
-    app.update();
+    // The layer resolves whole milliseconds: give the step a few of them.
+    for _ in 0..3 {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        app.update();
+    }
     let rm = app.world().entity(idle).get::<RemoteMotion>().unwrap();
     assert!(
         rm.wow_pos[2] < seated[2],

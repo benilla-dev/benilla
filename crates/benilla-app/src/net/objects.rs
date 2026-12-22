@@ -1101,6 +1101,7 @@ fn object_create(
                     last_apply_ms: now_ms,
                     last_apply_pos: position,
                     fired_at_ms: None,
+                    body: None,
                 }
             }
         });
@@ -1316,6 +1317,7 @@ struct Lateness<'a, 'w, 's> {
     late_ms: f64,
     speeds: MoveSpeeds,
     granted: u32,
+    owner: crate::player::MoverOwner,
     world: Option<&'a MoverWorld<'w, 's>>,
 }
 
@@ -1348,7 +1350,16 @@ fn seat_arrival(
         None => {
             let modes = rm.flags | late.granted;
             let riding = mv.transport.is_some();
-            catch_up(e, rm, late.late_ms, late.speeds, modes, riding, late.world);
+            catch_up(
+                e,
+                rm,
+                late.late_ms,
+                late.speeds,
+                modes,
+                late.owner,
+                riding,
+                late.world,
+            );
             let at = benilla_assets::coords::wow_to_bevy(rm.wow_pos);
             if t.translation != at {
                 t.translation = at;
@@ -1425,6 +1436,9 @@ fn unit_move(
             .get(e)
             .map_or_else(|_| MoveSpeeds::default(), |u| u.0),
         granted: modes.get(e).map_or(0, |m| m.0),
+        owner: crate::net::motion::owner_of(stores.get(e).ok(), |guid| {
+            stores.get(*index.0.get(&guid)?).ok()
+        }),
         world,
     };
     {
@@ -1517,6 +1531,7 @@ fn unit_move(
                 last_apply_ms: now_ms,
                 last_apply_pos: wow_pos,
                 fired_at_ms: None,
+                body: None,
             };
             let fire_ms = rm.relay.schedule(mv.wire_ms, now_ms, 0, true);
             debug_assert_eq!(
@@ -3388,6 +3403,7 @@ mod tests {
                 last_apply_ms: 0.0,
                 last_apply_pos: [0.0; 3],
                 fired_at_ms: None,
+                body: None,
             }
         }
 

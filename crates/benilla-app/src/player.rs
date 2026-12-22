@@ -203,6 +203,38 @@ pub(crate) fn self_controlled<'a>(
     false
 }
 
+/// What a unit's `CMovement` reads off the unit that owns it, for a mover other than our own:
+/// whether a player drives it (`0x5fa550`, [`self_controlled`]) and whether it is a ghost player
+/// (`0x631640`-`0x631656`: the type mask's player bit, then `PLAYER_FLAGS` 0x10). The player bit is
+/// the descriptor's `OBJECT_FIELD_TYPE` & 0x10 (`[[obj+8]+8]`, `0x5fa5cd`); `find` is the object
+/// manager's unit lookup by guid (`0x468460`, mask 0x8), so it answers only units.
+pub(crate) fn mover_owner<'a>(
+    fields: &'a benilla_protocol::ObjectFields,
+    find: impl Fn(u64) -> Option<&'a benilla_protocol::ObjectFields>,
+) -> MoverOwner {
+    let subject =
+        |f: &'a benilla_protocol::ObjectFields| (f, f.object_type_mask().unwrap_or(0) & 0x10 != 0);
+    let (fields, player) = subject(fields);
+    MoverOwner {
+        driven: self_controlled((fields, player), |guid| {
+            find(guid)
+                .filter(|f| f.object_type_mask().unwrap_or(0) & 0x8 != 0)
+                .map(subject)
+        }),
+        ghost: player && fields.player_is_ghost(),
+    }
+}
+
+/// [`mover_owner`]'s answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MoverOwner {
+    /// `0x5fa550`: the step height is `+0xb8`, the walkable limit cos 50° and the class word
+    /// 0x100111; otherwise 2.0, cos 80° and 0x102111 (`0x617430`, `0x6315f0`).
+    pub(crate) driven: bool,
+    /// The class word gains 0x8000 (`0x631658`).
+    pub(crate) ghost: bool,
+}
+
 /// `UNIT_FLAG_IN_COMBAT`, bit 19 of `UNIT_FIELD_FLAGS` (vmangos `UnitDefines.h:564`), read by the
 /// client as `shr reg,0x13; test rl,1`. The local player has no separate combat latch: its two
 /// hardcoded readers (`0x482f70`, `0x4d6038`) and `UnitAffectingCombat("player")` read this bit.

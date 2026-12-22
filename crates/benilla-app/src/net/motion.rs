@@ -24,7 +24,7 @@ pub(in crate::net) use modes::ROOT_APPLY_WIPE;
 pub(crate) use relay::{PendingMove, RelayMove};
 pub(crate) use remote::jump_seed;
 pub(in crate::net) use remote::{
-    apply_move, arrival_snap, catch_up, trace_relay, MoverWorld, RelayOutcome,
+    apply_move, arrival_snap, catch_up, owner_of, trace_relay, MoverWorld, RelayOutcome,
 };
 pub(super) use remote::{drain_pending_moves, extrapolate_remote_units};
 pub(crate) use remote::{FallHeight, MoveTick, RemoteMotion};
