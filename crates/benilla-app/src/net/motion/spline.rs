@@ -1646,11 +1646,6 @@ mod under_floor {
         app.add_message::<crate::creature_anim::HardLanding>();
         // The liquid and room facade, seeded empty: no liquid anywhere.
         benilla_world::world_point::init_world_point_resources(app.world_mut());
-        // The body a walker's swept step sweeps.
-        app.insert_resource(crate::player::PlayerCapsule(Collider::capsule(
-            crate::player::CAPSULE_RADIUS,
-            crate::player::CAPSULE_HEIGHT - 2.0 * crate::player::CAPSULE_RADIUS,
-        )));
         // `update()` never runs plugin `finish()`, where avian adds its diagnostics resources.
         app.finish();
         app.cleanup();
@@ -2606,11 +2601,6 @@ mod server_moved_players {
         app.init_asset::<Mesh>().init_resource::<ColliderEpoch>();
         app.add_message::<crate::creature_anim::HardLanding>();
         benilla_world::world_point::init_world_point_resources(app.world_mut());
-        // The body a walker's swept step sweeps.
-        app.insert_resource(crate::player::PlayerCapsule(Collider::capsule(
-            crate::player::CAPSULE_RADIUS,
-            crate::player::CAPSULE_HEIGHT - 2.0 * crate::player::CAPSULE_RADIUS,
-        )));
         app.finish();
         app.cleanup();
         // rim ─╮        ╭─ rim
@@ -3123,11 +3113,6 @@ mod inside_a_hull {
         app.init_asset::<Mesh>().init_resource::<ColliderEpoch>();
         app.add_message::<crate::creature_anim::HardLanding>();
         benilla_world::world_point::init_world_point_resources(app.world_mut());
-        // The body a walker's swept step sweeps.
-        app.insert_resource(crate::player::PlayerCapsule(Collider::capsule(
-            crate::player::CAPSULE_RADIUS,
-            crate::player::CAPSULE_HEIGHT - 2.0 * crate::player::CAPSULE_RADIUS,
-        )));
         app.finish();
         app.cleanup();
         app
