@@ -769,43 +769,63 @@ struct WalkStep {
     ground: bool,
 }
 
-/// The walker's swept step from `from` (last frame's xz and Y) to `xz` with Δz = 0, step-up `H`
-/// 2.0, keeping only Y (`0x6367b0`, the ground step zeroing Δz at `0x616cb0`).
+/// A walker's reference body: its unit's collision size (`[CMovement+0xb0]`, `+0xb4`, `+0xb8`) and
+/// what its unit says of its mover ([`crate::player::MoverOwner`]).
+#[derive(Clone, Copy)]
+struct WalkerBody {
+    size: crate::entities::CollisionBody,
+    height: f32,
+    owner: crate::player::MoverOwner,
+}
+
+/// The walker's step from `from` (last frame's xz and Y) to `xz` with Δz = 0 (`0x616cb0` zeroes
+/// it for a ground path), through the walk resolver (`0x6367b0`, in `0x634040`) on the unit's own
+/// reference body: the step height and walkable limit `0x617430` and `0x5fa550` give (a creature's
+/// 2.0 and cos 80°), the class word `0x6315f0`'s. It keeps only Y; a walk that loses its floor (it
+/// would start a fall) is `y: None`.
 fn walker_step(
     world: &benilla_world::collision::WorldCollision,
-    capsule: &avian3d::prelude::Collider,
+    walker: WalkerBody,
     (pxz, py): ([f32; 2], f32),
     xz: [f32; 2],
     hover: bool,
     water: Option<f32>,
 ) -> WalkStep {
-    let half_h = Vec3::Y * (crate::player::CAPSULE_HEIGHT * 0.5);
-    let from = Vec3::new(pxz[0], py, pxz[1]) + half_h;
-    // The frame's horizontal displacement as a one-second velocity: `grounded_step` travels
-    // `speed · dt`, and the reference's walk step takes a distance and a direction (`0x6367b0`).
-    let delta = Vec3::new(xz[0] - pxz[0], 0.0, xz[1] - pxz[1]);
-    let g = crate::player::mover::grounded_step(
-        world,
-        capsule,
-        from,
-        delta,
-        Duration::from_secs(1),
-        crate::player::mover::Support {
-            rise: crate::player::CREATURE_STEP_UP_HEIGHT,
-            offset: if hover {
-                crate::player::HOVER_HEIGHT
-            } else {
-                0.0
-            },
-            water,
-            // Per-frame state the memo does not keep; the path's next sample corrects a miss on a
-            // steep face.
-            steep: false,
-        },
-    );
+    let from = bevy_to_wow(Vec3::new(pxz[0], py, pxz[1]));
+    let to = bevy_to_wow(Vec3::new(xz[0], py, xz[1]));
+    let driven = walker.owner.driven;
+    let mut body = benilla_collision::assemble::Body::default();
+    body.st.pos = from;
+    body.st.radius = walker.size.radius;
+    body.st.vmax_land = crate::player::TERMINAL_VELOCITY;
+    body.st.vmax_swim = crate::player::FEATHER_TERMINAL_VELOCITY;
+    body.height = walker.height;
+    body.floor = from[2];
+    body.step_height = if driven {
+        walker.size.step
+    } else {
+        crate::player::CREATURE_STEP_UP_HEIGHT
+    };
+    body.player_driven = driven;
+    body.hover_rise = crate::player::HOVER_CLIMB_RATE;
+    body.support_pt = [0.0, 0.0, 1.0];
+    // A direction bit opens `0x634100`'s gate; HOVER keeps the body a yard up (`0x636e81`).
+    body.st.flags = 0x1 | if hover { 0x4000_0000 } else { 0 };
+    let d = [to[0] - from[0], to[1] - from[1], 0.0];
+    let travel = d[0].hypot(d[1]);
+    if travel > 0.0 {
+        body.st.f84 = travel;
+        body.st.f68 = d[0] / travel;
+        body.st.f6c = d[1] / travel;
+    }
+    // The liquid surface's Bevy y is its WoW z.
+    let mask = crate::player::mover::class_word(driven, water.is_some(), walker.owner.ghost);
+    // The frame's displacement over one second: the walk takes a distance and a direction.
+    let r = crate::player::mover::resolve_body(&mut body, world, d, 1000, mask, water);
+    let fell = body.st.flags & crate::creature_anim::move_flags::FALLING != 0;
     WalkStep {
-        y: g.unsupported.is_none().then_some(g.center.y - half_h.y),
-        ground: g.ground.is_some(),
+        y: (!fell && !r.gated).then(|| wow_to_bevy(body.st.pos).y),
+        ground: !fell && r.ground_record.is_some(),
     }
 }
 
@@ -840,6 +860,7 @@ const PARALLEL_CLAMP_JOBS: usize = 16;
 /// the casts can run on the compute pool, and its answer.
 pub(crate) struct ClampJob {
     entity: Entity,
+    walker: WalkerBody,
     display_id: Option<u32>,
     xz: [f32; 2],
     translation: Vec3,
@@ -860,7 +881,6 @@ fn eval_clamp_job(
     job: &mut ClampJob,
     world: &benilla_world::collision::WorldCollision,
     points: &benilla_world::world_point::WorldPoint,
-    capsule: &avian3d::prelude::Collider,
 ) {
     let water = job
         .water_walking
@@ -873,7 +893,7 @@ fn eval_clamp_job(
         })
         .flatten();
     if let Some((pxz, py)) = job.continuing {
-        let g = walker_step(world, capsule, (pxz, py), job.xz, job.hover, water);
+        let g = walker_step(world, job.walker, (pxz, py), job.xz, job.hover, water);
         // A sweep that finds no floor holds the server's pose, as `grounded_y` does: the step's
         // no-floor drop would ratchet below a surface the one-sided cast cannot find again.
         job.y = g.y.unwrap_or(job.seat_y);
@@ -919,16 +939,15 @@ pub(in crate::net) fn ground_clamp_creatures(
     // The liquid query: a water-walker's floor is the surface.
     points: benilla_world::world_point::WorldPoint,
     epoch: Res<benilla_world::collision::ColliderEpoch>,
-    // The body a walker's step sweeps: the shared player capsule. The reference sweeps each
-    // unit's own `CreatureModelData` radius and height (`[CMovement+0xb0]`/`+0xb4`); per-unit
-    // extents are not built.
-    capsule: Res<crate::player::PlayerCapsule>,
     // The frame clock an idle fall steps by, as the movement tick reads its own (`0x616800`).
     time: Res<Time>,
     // A fall's landing raises the fall height `0x602d00` reads (`0x7c60c0`).
     mut landings: MessageWriter<crate::creature_anim::HardLanding>,
     mut commands: Commands,
     mut jobs: Local<Vec<ClampJob>>,
+    // The units a possessed walker's `0x5fa550` follows its charm chain through.
+    stores: Query<&ObjectStore>,
+    index: Option<Res<GuidIndex>>,
     mut q: Query<
         (
             Entity,
@@ -948,6 +967,11 @@ pub(in crate::net) fn ground_clamp_creatures(
             Has<crate::transport::TransportRider>,
             // A create or movement block posed it this frame.
             Has<FromBlock>,
+            // The unit's own collision size (`[CMovement+0xb0]`, `+0xb4`, `+0xb8`), which its walk
+            // sweeps, and its descriptor, which says who drives its mover.
+            Option<&crate::entities::CollisionBody>,
+            Option<&CollisionHeight>,
+            Option<&ObjectStore>,
         ),
         // A mount is a model of its unit with no movement of its own (`0x607a00`), and its
         // `Transform` is host-local: a world probe there would sink it under the rider.
@@ -982,8 +1006,28 @@ pub(in crate::net) fn ground_clamp_creatures(
         mut motion,
         rider,
         from_block,
+        size,
+        height,
+        store,
     ) in &mut q
     {
+        let walker = WalkerBody {
+            size: size.copied().unwrap_or_default(),
+            height: height.copied().unwrap_or_default().0,
+            owner: match store {
+                Some(s) => crate::player::mover_owner(&s.0, |guid| {
+                    stores
+                        .get(*index.as_deref()?.0.get(&guid)?)
+                        .ok()
+                        .map(|u| &u.0)
+                }),
+                // No descriptor yet: a player's mover is its own, a creature's nobody's.
+                None => crate::player::MoverOwner {
+                    driven: net.kind == EntityKind::Player,
+                    ghost: false,
+                },
+            },
+        };
         visited += 1;
         // The block's fall start is the status's, taken at this visit or not at all: a mover the
         // block left moving, swimming or on a path starts none (`0x61943c`).
@@ -1089,7 +1133,7 @@ pub(in crate::net) fn ground_clamp_creatures(
             if let Some(from) = ended {
                 let water = water_at(t.translation);
                 let raw = t.translation.y;
-                let walked = walker_step(&world, &capsule.0, from, xz, hover, water).y;
+                let walked = walker_step(&world, walker, from, xz, hover, water).y;
                 let y = walked
                     .filter(|w| (raw - w).powi(2) < PATH_END_SNAP_SQ)
                     .unwrap_or(raw);
@@ -1209,8 +1253,8 @@ pub(in crate::net) fn ground_clamp_creatures(
                 }
             }
         }
-        // A continuing walker takes the swept step from last frame's pose with Δz = 0 (step-up
-        // `H` 2.0) and keeps only Y, so it rides a hill its chord cuts under. A new path settles
+        // A continuing walker takes the step from last frame's pose with Δz = 0 on its own body
+        // ([`walker_step`]) and keeps only Y, so it rides a hill its chord cuts under. A new path settles
         // down from its seat (`0x636dcd`-`0x636e45`, `d·1.849 + 1/36`).
         let path = spline.map(|s| (s.id, s.start));
         let continuing = clamped
@@ -1223,6 +1267,7 @@ pub(in crate::net) fn ground_clamp_creatures(
         }
         jobs.push(ClampJob {
             entity,
+            walker,
             display_id: net.display_id,
             xz,
             translation: t.translation,
@@ -1246,25 +1291,24 @@ pub(in crate::net) fn ground_clamp_creatures(
         let chunk_size = jobs.len().div_ceil(threads).max(1);
         let world_ref = &world;
         let points_ref = &points;
-        let cap_ref = &capsule.0;
         pool.scope(|s| {
             for chunk in jobs.chunks_mut(chunk_size) {
                 s.spawn(async move {
                     for job in chunk {
-                        eval_clamp_job(job, world_ref, points_ref, cap_ref);
+                        eval_clamp_job(job, world_ref, points_ref);
                     }
                 });
             }
         });
     } else {
         for job in jobs.iter_mut() {
-            eval_clamp_job(job, &world, &points, &capsule.0);
+            eval_clamp_job(job, &world, &points);
         }
     }
 
     let trace_clmp = benilla_assets::trace::enabled_for("clmp");
     for job in jobs.iter() {
-        let Ok((_, _, _, mut t, mut clamped, _, _, _, mut motion, _, _)) = q.get_mut(job.entity)
+        let Ok((_, _, _, mut t, mut clamped, _, _, _, mut motion, ..)) = q.get_mut(job.entity)
         else {
             continue;
         };
@@ -3252,6 +3296,59 @@ mod inside_a_hull {
             peak = peak.max(y);
         }
         assert!(peak > 2.5, "the walker climbed the hill: peak {peak}");
+    }
+
+    /// A creature's walk stands on faces up to 80° from flat, a player's up to 50° (`0x5fa550`
+    /// false and true): a creature walks its path up a 65° ramp a player-type unit's walk cannot
+    /// climb.
+    #[test]
+    fn a_creature_walks_its_path_up_a_ramp_too_steep_for_a_player() {
+        // A 65° ramp from x = −2 up to a ledge, the profile in x, extruded across z.
+        let rise = 65f32.to_radians().tan() * 2.0;
+        let profile: [(f32, f32); 4] = [(-20.0, 0.0), (-2.0, 0.0), (0.0, rise), (20.0, rise)];
+        let walk = |kind: EntityKind| {
+            let mut app = world();
+            let mut verts = Vec::new();
+            let mut tris = Vec::new();
+            for (i, &(x, y)) in profile.iter().enumerate() {
+                verts.push(Vec3::new(x, y, -10.0));
+                verts.push(Vec3::new(x, y, 10.0));
+                if i > 0 {
+                    let b = (i as u32 - 1) * 2;
+                    tris.push([b, b + 1, b + 3]);
+                    tris.push([b, b + 3, b + 2]);
+                }
+            }
+            app.world_mut().spawn((
+                RigidBody::Static,
+                Collider::trimesh(verts, tris),
+                Transform::default(),
+            ));
+            let unit = spawn_unit(&mut app, Vec3::new(-4.0, 0.0, 0.0));
+            app.world_mut().get_mut::<NetEntity>(unit).unwrap().kind = kind;
+            app.update();
+            clamp(&mut app);
+            path(&mut app, unit, 7, [-4.0, 0.0, 0.0], [-1.0, 0.0, 0.0], 4);
+            let mut peak = f32::MIN;
+            for i in 1..=30 {
+                let x = -4.0 + i as f32 * 0.1;
+                let mut t = app.world_mut().get_mut::<Transform>(unit).unwrap();
+                t.translation = Vec3::new(x, 0.0, 0.0);
+                clamp(&mut app);
+                peak = peak.max(y_of(&app, unit));
+            }
+            peak
+        };
+        let creature = walk(EntityKind::Unit);
+        let player = walk(EntityKind::Player);
+        assert!(
+            creature > 1.5,
+            "the creature walked up the ramp: peak {creature}"
+        );
+        assert!(
+            player < 0.5,
+            "the player-type walk stopped at its foot: peak {player}"
+        );
     }
 
     /// The shipped `G_Cage.mdx` hull at its spawn (guid 29361), the terrain under it, and a unit
