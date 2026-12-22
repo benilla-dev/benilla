@@ -68,7 +68,7 @@ pub(super) fn carry(
 /// start `+0x7c` stays where the deck last carried it, and the leave maps it out by that frame.
 fn push_off(player: &mut Player, to: Vec3, t: f32) {
     let from = player.pos;
-    player.pos = from + (to - from).normalize_or_zero() * t;
+    player.pos = super::mover::carrier_stop(from, to, t);
     benilla_assets::trace::line(
         "ride",
         &format!(
