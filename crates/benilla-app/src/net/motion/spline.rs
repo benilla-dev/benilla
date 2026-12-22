@@ -659,8 +659,6 @@ const FOOT_SLACK: f32 = 1.0 / 36.0;
 /// The squared distance (yd²) from the walked pose at which a ground path's end point snaps the
 /// mover onto itself: `0x616d60` compares with 9.0 (`0x80c5bc`, at `0x616d90`).
 const PATH_END_SNAP_SQ: f32 = 9.0;
-/// The pitch (rad) a water-walker must exceed to gather the liquid: −37° (`0x80dfe8`, `0x63161e`).
-const WATER_WALK_PITCH: f32 = -0.645_771_8;
 /// The most a hovering faller's sweep reaches below its feet (yd): `0x632ba0` measures the drop
 /// to the floor from 1.0 (`0x632c8c`, `0x632a30`) and extends the volume down by it.
 const HOVER_FALL_DROP: f32 = 1.0;
@@ -675,7 +673,7 @@ const FALL_REFUSED: u32 = crate::creature_anim::move_flags::SWIMMING
     | crate::creature_anim::move_flags::FIXED_Z;
 /// The most of a frame the movement tick integrates per mover (ms, `0x616642`); `0x616620`
 /// skips the rest.
-const TICK_WINDOW_MAX_MS: u64 = 250;
+pub(super) const TICK_WINDOW_MAX_MS: u64 = 250;
 
 /// An idle unit's fall from where it stands, played frame by frame as the reference's movement
 /// tick integrates it (`0x616620`): the arc's clock `+0x78` from rest at the seat `+0x7c`
@@ -822,7 +820,7 @@ fn walker_step(
     // The liquid surface's Bevy y is its WoW z.
     let mask = crate::player::mover::class_word(driven, water.is_some(), walker.owner.ghost);
     // Over the frame's own ms: the tick's step `L` reaches `0x634040` as the pass's `r`
-    // (`0x6166ff` → `0x616de0`, `0x616f35` → `0x616cb0`, `0x616d14` → `0x634040`).
+    // (`0x6166fe` → `0x616de0`, `0x616f35` → `0x616cb0`, `0x616d14` → `0x634040`).
     let r = crate::player::mover::resolve_body(&mut body, world, d, ms, mask, water);
     let fell = body.st.flags & crate::creature_anim::move_flags::FALLING != 0;
     WalkStep {
@@ -897,6 +895,13 @@ fn eval_clamp_job(
         })
         .flatten();
     if let Some((pxz, py)) = job.continuing {
+        if job.ms == 0 {
+            // A frame under a whole ms runs no tick (`0x6166eb`): the walker holds its Y and the
+            // step's XZ waits for the next frame's, from where it last stood.
+            job.y = py;
+            job.xz = pxz;
+            return;
+        }
         let g = walker_step(
             world,
             job.walker,
@@ -906,8 +911,7 @@ fn eval_clamp_job(
             water,
             job.ms,
         );
-        // A sweep that finds no floor holds the server's pose, as `grounded_y` does: the step's
-        // no-floor drop would ratchet below a surface the one-sided cast cannot find again.
+        // A walk that loses its floor, or whose world is not loaded, holds the server's pose.
         job.y = g.y.unwrap_or(job.seat_y);
         job.hit_ground = g.ground;
         job.noflr = g.y.is_none();
@@ -993,10 +997,10 @@ pub(in crate::net) fn ground_clamp_creatures(
     let cost = clamp_cost_enabled();
     let legacy = clamp_seat_disabled();
     let now_ms = time.elapsed().as_millis() as u64;
-    // The frame's window, as the movement tick steps it (`0x616620`, at most 250 ms).
-    let frame_ms = (time.delta_secs() * 1000.0)
-        .round()
-        .min(TICK_WINDOW_MAX_MS as f32) as i32;
+    // The frame's window on a whole-ms clock, as the movement tick takes `now − previous`
+    // (`0x61662f`), so the fractions carry from frame to frame; at most 250 ms (`0x616642`).
+    let before_ms = time.elapsed().saturating_sub(time.delta()).as_millis() as u64;
+    let frame_ms = now_ms.saturating_sub(before_ms).min(TICK_WINDOW_MAX_MS) as i32;
     let t0 = cost.then(std::time::Instant::now);
     let (mut visited, mut skipped, mut held, mut cast, mut swept, mut hit_n, mut moved) =
         (0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32);
@@ -1119,8 +1123,10 @@ pub(in crate::net) fn ground_clamp_creatures(
         let move_word = motion.as_deref().map_or(0, |m| m.flags) | granted.0;
         // The liquid joins the mover's world off the swim and pitched above −37° (`0x631610`-
         // `0x63162e`).
-        let water_walking =
-            granted.water_walking() && motion.as_deref().is_none_or(|m| m.pitch > WATER_WALK_PITCH);
+        let water_walking = granted.water_walking()
+            && motion
+                .as_deref()
+                .is_none_or(|m| m.pitch > crate::player::WATER_WALK_PITCH_FLOOR);
         // A water-walker's floor is the surface, asked only where a step needs it.
         let water_at = |at: Vec3| {
             water_walking
@@ -1147,6 +1153,10 @@ pub(in crate::net) fn ground_clamp_creatures(
                 .filter(|c| !legacy && !starts && c.path.is_some())
                 .map(|c| (c.xz, c.y_written));
             if let Some(from) = ended {
+                if frame_ms == 0 {
+                    // No tick under a whole ms (`0x6166eb`): the end step waits for the next frame.
+                    continue;
+                }
                 let water = water_at(t.translation);
                 let raw = t.translation.y;
                 let walked = walker_step(&world, walker, from, xz, hover, water, frame_ms).y;
@@ -2682,6 +2692,14 @@ mod server_moved_players {
             .expect("run the clamp");
     }
 
+    /// One 16 ms frame: the frame clock moves on, so the walk ticks (`0x6166eb`), then the clamp.
+    fn walk_frame(app: &mut App) {
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(Duration::from_millis(16));
+        clamp(app);
+    }
+
     fn y_of(app: &App, e: Entity) -> f32 {
         app.world().get::<Transform>(e).unwrap().translation.y
     }
@@ -2748,7 +2766,7 @@ mod server_moved_players {
             t.translation.x += 0.25;
             t.translation.y = RIM_Z;
         }
-        clamp(&mut app);
+        walk_frame(&mut app);
         let stepped = walkers.iter().map(|&e| y_of(&app, e));
         settled.into_iter().zip(stepped).map(Into::into).collect()
     }
@@ -2764,6 +2782,10 @@ mod server_moved_players {
         assert!(
             few.iter().all(|[_, y]| *y < RIM_Z),
             "every walker steps down: {few:?}"
+        );
+        assert!(
+            few.iter().any(|[settled, stepped]| settled != stepped),
+            "a step along the slopes moves its walkers: {few:?}"
         );
         assert_eq!(walk_together(&spots), few);
     }
@@ -2801,7 +2823,7 @@ mod server_moved_players {
         // spline away.
         app.world_mut().entity_mut(body).remove::<Spline>();
         set_y(&mut app, body, RIM_Z);
-        clamp(&mut app);
+        walk_frame(&mut app);
         assert_grounded(&app, body, "the path's end keeps its walked Z");
         clamp(&mut app);
         assert_grounded(&app, body, "and stands");
@@ -2826,14 +2848,14 @@ mod server_moved_players {
         app.world_mut().entity_mut(body).remove::<Spline>();
         let far = FLOOR_Y + 3.01;
         set_y(&mut app, body, far);
-        clamp(&mut app);
+        walk_frame(&mut app);
         assert_eq!(y_of(&app, body), far, "3 yd on: the end point");
         let near = FLOOR_Y + 2.99;
         walking(&mut app, body);
         clamp(&mut app);
         app.world_mut().entity_mut(body).remove::<Spline>();
         set_y(&mut app, body, near);
-        clamp(&mut app);
+        walk_frame(&mut app);
         assert_grounded(&app, body, "under 3 yd: the walked Z");
     }
 
@@ -3346,6 +3368,60 @@ mod inside_a_hull {
         }
     }
 
+    /// The walk runs on the whole-ms clock (`0x61662f`): three 60 fps frames climb 16, 17 and
+    /// 17 ms of the hover rise, the fractions carried, and a frame under a ms ticks nothing
+    /// (`0x6166eb`), holding the walker and the step it owes for the next frame.
+    #[test]
+    fn a_walker_steps_whole_ms_and_carries_the_rest() {
+        let mut app = world();
+        floor_at(&mut app, 0.0);
+        let unit = spawn_unit(&mut app, Vec3::new(-4.0, 0.0, 0.0));
+        app.world_mut()
+            .entity_mut(unit)
+            .insert(crate::net::UnitMoveModes(
+                crate::creature_anim::move_flags::HOVER,
+            ));
+        app.update();
+        clamp(&mut app);
+        path(&mut app, unit, 7, [-4.0, 0.0, 0.0], [4.0, 0.0, 0.0], 4);
+        let mut x = -4.0f32;
+        let mut frame = |app: &mut App, advance: &dyn Fn(&mut Time)| {
+            x += 0.1;
+            let mut t = app.world_mut().get_mut::<Transform>(unit).unwrap();
+            t.translation = Vec3::new(x, t.translation.y, 0.0);
+            advance(&mut app.world_mut().resource_mut::<Time>());
+            clamp(app);
+            y_of(app, unit)
+        };
+        // The settle frame, ending on a whole ms.
+        frame(&mut app, &|t| {
+            let next = Duration::from_millis(t.elapsed().as_millis() as u64 + 1);
+            t.advance_to(next);
+        });
+        let mut c = 0.0f32;
+        for ms in [16.0, 17.0, 17.0] {
+            let y = frame(&mut app, &|t| {
+                t.advance_by(Duration::from_nanos(16_666_667))
+            });
+            c = (2.0 * c + 7.0 * ms * 0.001).min(1.0);
+            assert!((y - c).abs() < 0.002, "{ms} ms climbs to {c:.4}: {y}");
+        }
+        let (owed, held) = (
+            app.world().get::<GroundClamped>(unit).unwrap().xz,
+            y_of(&app, unit),
+        );
+        let y = frame(&mut app, &|t| t.advance_by(Duration::from_micros(400)));
+        assert_eq!(y, held, "under a ms the walker holds");
+        assert_eq!(
+            app.world().get::<GroundClamped>(unit).unwrap().xz,
+            owed,
+            "and the step waits to be taken from where it last stood"
+        );
+        let y = frame(&mut app, &|t| t.advance_by(Duration::from_millis(16)));
+        c = (2.0 * c + 7.0 * 0.016).min(1.0);
+        assert!((y - c).abs() < 0.002, "the next frame's 16 ms climbs: {y}");
+    }
+
     /// A creature's walk stands on faces up to 80° from flat, a player's up to 50° (`0x5fa550`
     /// false and true): a creature walks its path up a 65° ramp a player-type unit's walk cannot
     /// climb.
@@ -3462,7 +3538,7 @@ mod inside_a_hull {
         for i in 1..=5 {
             let mut t = app.world_mut().get_mut::<Transform>(npc).unwrap();
             t.translation = Vec3::new(i as f32 * 0.1, 2.1, 0.0);
-            clamp(&mut app);
+            walk_frame(&mut app);
         }
         // The floor lands under a walker mid-path: the path continues where it stood (under it).
         floor_at(&mut app, 2.0);
@@ -3470,7 +3546,7 @@ mod inside_a_hull {
         app.update();
         let mut t = app.world_mut().get_mut::<Transform>(npc).unwrap();
         t.translation = Vec3::new(0.6, 2.1, 0.0);
-        clamp(&mut app);
+        walk_frame(&mut app);
         assert!(
             y_of(&app, npc) < 1.0,
             "mid-path the walker continues from where it stood: {}",
@@ -3480,7 +3556,7 @@ mod inside_a_hull {
         path(&mut app, npc, 2, [0.6, 0.0, 2.1], [4.0, 0.0, 2.1], 2);
         let mut t = app.world_mut().get_mut::<Transform>(npc).unwrap();
         t.translation = Vec3::new(0.7, 2.1, 0.0);
-        clamp(&mut app);
+        walk_frame(&mut app);
         assert!(
             (y_of(&app, npc) - 2.0).abs() < 1e-3,
             "a new path is seated from the server's own Z: {}",

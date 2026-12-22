@@ -21,7 +21,7 @@ pub(super) const MOUSELOOK_PITCH_CLAMP: f32 = 1.553_343;
 
 /// Water walking sees the water only while the mover pitch is strictly above −37° (`[0x80dfe8]`,
 /// the third gate of the trace-mask arm `0x6315f0`); aiming lower sinks a water-walker in.
-pub(super) const WATER_WALK_PITCH_FLOOR: f32 = -0.645_771_8;
+pub(crate) const WATER_WALK_PITCH_FLOOR: f32 = -0.645_771_8;
 /// Turn-rate scale while translating or falling (`flags & 0x200f`).
 pub(super) const TURN_RATE_MOVING: f32 = 0.75;
 
