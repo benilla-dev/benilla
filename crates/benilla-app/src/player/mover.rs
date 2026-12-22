@@ -983,6 +983,39 @@ mod tests {
     use avian3d::prelude::*;
     use bevy::ecs::system::RunSystemOnce;
 
+    /// A jump on a rising lift, carried each frame before the mover as `ride::carry` does: the
+    /// arc's anchor `+0x7c` lives in the transport's frame (`0x7c6620`), so the drop `0x7c6110`
+    /// measures from a carried anchor and the body keeps the deck's rise as well as its own arc.
+    #[test]
+    fn a_jump_on_a_rising_lift_keeps_rising_with_it() {
+        const RISE: f32 = 10.0;
+        let dt = 1.0 / 60.0;
+        let jump = |rise: f32| {
+            world_from_profile(&[(-50.0, -500.0), (50.0, -500.0)])
+                .world_mut()
+                .run_system_once(move |world: benilla_world::collision::WorldCollision| {
+                    let mut p = standing(Player::default());
+                    start_reference_fall(&mut p, JUMP_SPEED, 0, 0.0);
+                    p.vel_y = JUMP_SPEED;
+                    p.launch_vz = JUMP_SPEED;
+                    let mut deck_y = 0.0;
+                    for _ in 0..30 {
+                        deck_y += rise * dt;
+                        p.carry_to(p.pos + Vec3::Y * rise * dt);
+                        frame(&world, &mut p, Vec3::ZERO, false);
+                    }
+                    p.pos.y - deck_y
+                })
+                .unwrap()
+        };
+        let (still, rising) = (jump(0.0), jump(RISE));
+        assert!(still > 0.5, "half a second up the arc: {still}");
+        assert!(
+            (rising - still).abs() < 1.0e-3,
+            "above the rising deck, the same arc: {rising} against {still}"
+        );
+    }
+
     /// [`frame`] for the other test modules.
     pub(super) fn frame_for_tests(
         world: &benilla_world::collision::WorldCollision,

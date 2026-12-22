@@ -86,10 +86,13 @@ fn push_off(player: &mut Player, to: Vec3, t: f32) {
 impl Player {
     /// Moves the rider to its deck-carried `world` feet, and the arc's launch height with it: a
     /// rider's fall start `+0x7c` lives in the transport's frame (`0x7c6620` maps it at board and
-    /// leave), where the fall height (`0x7c60c0`) and FALLINGFAR (`0x633240`) measure it. A deck
-    /// pose is yaw-only, so the launch height moves by the feet's own vertical carry.
+    /// leave), where the fall height (`0x7c60c0`), FALLINGFAR (`0x633240`) and the arc's drop
+    /// (`0x7c6110`: `D(t) + z − +0x7c`) measure it. A deck pose is yaw-only, so the launch height
+    /// moves by the feet's own vertical carry, the reference body's and the arc's alike.
     pub(super) fn carry_to(&mut self, world: Vec3) {
-        self.fall_start_y += world.y - self.pos.y;
+        let dy = world.y - self.pos.y;
+        self.fall_start_y += dy;
+        self.ref_body.st.f7c += dy;
         self.pos = world;
     }
 }
