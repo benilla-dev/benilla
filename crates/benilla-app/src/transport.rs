@@ -220,6 +220,14 @@ struct Lift {
 }
 
 impl Transport {
+    /// Whether the transport's tick sweeps each mover it carries along its move (the carrier
+    /// push `0x6343b0`). A type 11's does: `0x5f5f10` holds the push's one call site
+    /// (`0x5f615e`). A type 15's (`0x5f50a0`) hands its passengers the new frame and sweeps
+    /// nothing, so a ship carries its riders through whatever its berth overlaps.
+    pub(crate) fn sweeps_riders(&self) -> bool {
+        matches!(self.drive, Drive::Lift(_))
+    }
+
     /// Which drive is underneath, for the instruments only (`WOW_LIFT_CENSUS`).
     pub(crate) fn drive_label(&self) -> &'static str {
         match &self.drive {
