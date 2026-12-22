@@ -818,10 +818,10 @@ pub(super) fn carrier_push(
 /// included; `None` when it rides on: in the clear, over a world not loaded under the box
 /// (`0x634524`: the push returns after a failed query), or when the sweep itself fails.
 ///
-/// Deviation: a failed sweep rides on, where the reference never tests the sweep's return
-/// (`0x6345c3`) and, its failure exit (`0x632c9c` → `0x632ca2`) leaving the hit slot unwritten,
-/// compares the stale matrix pointer in that slot (`0x6345b6`, `0x6345c8`) with the count and
-/// pushes the rider off at the whole distance; that is a stale read, not a contact.
+/// Deviation: a failed sweep rides on, because the reference's push there is a stale read, not a
+/// contact: it never tests the sweep's return (`0x6345c3`), and the failure exit (`0x632c9c` →
+/// `0x632ca2`) leaves the hit slot holding the matrix pointer (`0x6345b6`), which it compares with
+/// the count (`0x6345c8`) and so pushes the rider off at the whole distance.
 pub(crate) fn carrier_sweep(
     body: &benilla_collision::assemble::Body,
     world: &benilla_world::collision::WorldCollision<'_, '_>,
@@ -852,10 +852,9 @@ pub(crate) fn carrier_sweep(
 /// Where the carrier push stops a rider it carried from `from` toward `to` (one frame's axes)
 /// after `t` of the way: at the contact the sweep found.
 ///
-/// Deviation: the stop lies along the deck's move in the world, where the reference adds the
-/// world-frame `u·a` to the deck-local `+0x10` (`0x6345e3`-`0x63460d`) and so turns the stop by
-/// the deck's facing, a frame mix-up that shows only on a lift moving sideways with a facing; on a
-/// vertical lift the two agree.
+/// Deviation: the stop lies along the deck's move in the world, because the reference's adds the
+/// world-frame `u·a` to the deck-local `+0x10` (`0x6345e3`-`0x63460d`), a frame mix-up that turns
+/// the stop by the deck's facing on a lift moving sideways; on a vertical lift the two agree.
 pub(crate) fn carrier_stop(from: Vec3, to: Vec3, t: f32) -> Vec3 {
     from + (to - from).normalize_or_zero() * t
 }
