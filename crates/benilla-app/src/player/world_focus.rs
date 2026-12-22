@@ -132,15 +132,13 @@ pub(crate) fn residency_reached(p: &WorldLoadProgress, at: Vec3) -> bool {
     p.focus_resident && p.total > 0 && focus_is_under(p, at)
 }
 
-/// Whether the body is seated on a transport that has not placed it or has no collider yet: the
+/// Whether the body is seated on a deck that has not placed it or has no collider yet, armed as a
+/// transport or not: the
 /// reference does not move a passenger whose transport's model is not loaded (flag 0x8000000, set
 /// at boarding `0x5f55a7`/`0x5f6533`, skipped by the mover walk `0x615b4d`, cleared by the tick
 /// once the entity is ready, `0x5f5ffb`/`0x5f6206`). A transport whose entity is gone does not
 /// hold it ([`super::ride::carry`] takes it off).
-fn awaits_deck(
-    player: &Player,
-    decks: &Query<Has<avian3d::prelude::Collider>, With<crate::transport::Transport>>,
-) -> bool {
+fn awaits_deck(player: &Player, decks: &Query<Has<avian3d::prelude::Collider>>) -> bool {
     player
         .ride
         .as_ref()
@@ -155,8 +153,8 @@ pub(super) fn release_post_snap_hold(
     time: Res<Time>,
     mut last_counters: Local<Option<[usize; 6]>>,
     net_cmds: Option<Res<crate::net::NetCommands>>,
-    // Whether each transport has its collision model in yet.
-    decks: Query<Has<avian3d::prelude::Collider>, With<crate::transport::Transport>>,
+    // Whether each deck has its collision model in yet.
+    decks: Query<Has<avian3d::prelude::Collider>>,
 ) {
     let Some(p) = progress else { return };
     // Residency counts only for the tile under the body. On a mismatch (the teleport's snap frame,
@@ -609,6 +607,44 @@ mod tests {
             .insert(avian3d::prelude::Collider::cuboid(4.0, 0.5, 4.0));
         step(&mut app, 0.1, presentable);
         assert!(!settling(&mut app), "the deck is in: the hold ends");
+    }
+
+    /// A seat on a deck whose template has not armed it as a transport yet holds the arrival as
+    /// well, and so does a deck with its collider that has not placed the rider; placed, it ends.
+    #[test]
+    fn an_unarmed_or_unplaced_deck_holds_the_arrival() {
+        const DECK: u64 = 0xF120_0000_0000_0004;
+        let mut app = app();
+        app.world_mut().resource_mut::<Player>().world_stale = false;
+        let deck = app
+            .world_mut()
+            .spawn((Transform::default(), crate::net::Guid(DECK)))
+            .id();
+        app.world_mut().resource_mut::<Player>().ride = Some(super::super::PlayerRide {
+            entity: deck,
+            guid: DECK,
+            local_pos: Vec3::ZERO,
+            boat_yaw: 0.0,
+            placed: false,
+        });
+        let presentable = |p: &mut WorldLoadProgress| {
+            p.total = 2000;
+            p.ready = 2000;
+            p.colliders_pending = 0;
+            p.scene_ready = true;
+        };
+        step(&mut app, 1.0, presentable);
+        assert!(settling(&mut app), "a deck not armed and with no model");
+        app.world_mut()
+            .entity_mut(deck)
+            .insert(avian3d::prelude::Collider::cuboid(4.0, 0.5, 4.0));
+        step(&mut app, 0.1, presentable);
+        assert!(settling(&mut app), "its model in, the rider not placed");
+        if let Some(r) = app.world_mut().resource_mut::<Player>().ride.as_mut() {
+            r.placed = true;
+        }
+        step(&mut app, 0.1, presentable);
+        assert!(!settling(&mut app), "placed on its deck: the hold ends");
     }
 
     /// On a teleport's snap frame the focus can still describe the departure tile as resident.
