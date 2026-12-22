@@ -507,8 +507,13 @@ pub(in crate::net) fn reckon(
         body.walk = rm.walk_velocity(speeds, orientation);
         // `0x7c5360`'s displacement: falling, the locked heading at the locked speed; grounded,
         // the direction bits' velocity, which is the current speed and heading too.
+        // The layer runs in whole ms; the displacement covers exactly those, the fraction carried.
+        let total = dt_s * 1000.0 + carry;
+        let ms = total.floor().max(0.0);
+        let carry_out = total - ms;
+        let secs = ms * 0.001;
         let disp = if body.st.flags & move_flags::FALLING != 0 {
-            let v = body.st.f84 * dt_s;
+            let v = body.st.f84 * secs;
             [body.st.f68 * v, body.st.f6c * v, 0.0]
         } else {
             let [x, y] = body.walk;
@@ -518,21 +523,18 @@ pub(in crate::net) fn reckon(
                 body.st.f68 = x / speed;
                 body.st.f6c = y / speed;
             }
-            [x * dt_s, y * dt_s, 0.0]
+            [x * secs, y * secs, 0.0]
         };
         let intended = [rm.wow_pos[0] + disp[0], rm.wow_pos[1] + disp[1]];
         // `WATER_WALKING` makes the liquid plane floor unless swimming or pitched at or below −37°
         // (`0x631610`-`0x63162e`).
         let water_walk = modes & move_flags::WATER_WALKING != 0
             && modes & move_flags::SWIMMING == 0
-            && rm.pitch > WATER_WALK_PITCH;
+            && rm.pitch > crate::player::WATER_WALK_PITCH_FLOOR;
         let water = water_walk
             .then(|| liquid.liquid_at(e, rm.wow_pos).map(|hit| hit.surface_z))
             .flatten();
         let mask = crate::player::mover::class_word(owner.driven, water.is_some(), owner.ghost);
-        let total = dt_s * 1000.0 + carry;
-        let ms = total.floor().max(0.0);
-        let carry_out = total - ms;
         // A pass whose world query fails, over a world not loaded, skips the time left
         // (`0x634154` → `0x615ae0`, `0x6342a3`): the mover stands where it got to.
         crate::player::mover::resolve_body(&mut body, world, disp, ms as i32, mask, water);
@@ -559,9 +561,6 @@ pub(in crate::net) fn reckon(
     }
 }
 
-/// The pitch a water-walker must exceed to gather the liquid: −37° (`0x80dfe8`, `0x63161e`).
-const WATER_WALK_PITCH: f32 = f32::from_bits(0xbf25_514d);
-
 /// A remote mover's reference body as its last applied move leaves it: the pose and flags, a fall
 /// re-seeded at the current height with the arc's current vertical speed (`+0xa0`, up negative;
 /// the same parabola as the packet's own launch and fall time), and its frozen horizontal.
@@ -570,8 +569,9 @@ fn body_from_move(rm: &RemoteMotion) -> benilla_collision::assemble::Body {
     body.st.pos = rm.wow_pos;
     body.floor = rm.wow_pos[2];
     body.support_pt = [0.0, 0.0, 1.0];
-    body.st.flags = rm.flags & move_flags::FALLING;
     if rm.flags & move_flags::FALLING != 0 {
+        // The wire's falling-far bit rides with the fall (`0x4000`, set by `0x633240`).
+        body.st.flags = rm.flags & (move_flags::FALLING | 0x4000);
         body.st.fa0 = -rm.vertical_velocity;
         body.st.f78 = 0;
         body.st.f7c = rm.wow_pos[2];
@@ -679,7 +679,12 @@ pub(in crate::net) fn extrapolate_remote_units(
                 std::time::Duration::from_secs_f64(rest)
             }
             None => time.delta(),
-        };
+        }
+        // A window over 250 ms steps its last 250 and skips the rest (`0x616642` →
+        // `0x61665f`, `0x615ae0`), which for a remote moves nothing.
+        .min(std::time::Duration::from_millis(
+            super::spline::TICK_WINDOW_MAX_MS,
+        ));
         let dt = step.as_secs_f32();
         if benilla_assets::trace::enabled() {
             let silent = now_ms - rm.last_apply_ms;
@@ -1162,6 +1167,42 @@ mod under_floor {
         );
     }
 
+    /// A frame past 250 ms steps 250 of it and skips the rest (`0x616642` → `0x61665f`,
+    /// `0x615ae0`), so a one-second hitch moves a runner as far as a quarter second does.
+    #[test]
+    fn a_long_frame_steps_its_last_quarter_second() {
+        let run = |window: Duration| {
+            let (mut app, e) = half_arrived_world(move_flags::FORWARD);
+            app.world_mut().entity_mut(e).insert(crate::net::UnitSpeeds(
+                benilla_protocol::events::MoveSpeeds {
+                    walk: 2.0,
+                    run: 2.0,
+                    run_back: 2.0,
+                    swim: 2.0,
+                    swim_back: 2.0,
+                    turn_rate: 0.0,
+                },
+            ));
+            floor_at(&mut app, FLOOR_Y);
+            app.world_mut().resource_mut::<ColliderEpoch>().bump();
+            app.update();
+            let x0 = app.world().get::<RemoteMotion>(e).unwrap().wow_pos[0];
+            app.world_mut()
+                .resource_mut::<Time<Real>>()
+                .advance_by(window);
+            app.world_mut()
+                .run_system_once(extrapolate_remote_units)
+                .expect("extrapolate");
+            app.world().get::<RemoteMotion>(e).unwrap().wow_pos[0] - x0
+        };
+        let quarter = run(Duration::from_millis(250));
+        assert!(
+            (quarter - 0.5).abs() < 1.0e-3,
+            "a quarter second at 2 yd/s runs half a yard: {quarter}"
+        );
+        assert_eq!(run(Duration::from_secs(1)), quarter);
+    }
+
     /// The lever sinks a standing mover; it runs only with the env var set, since the lever is a
     /// process-wide `OnceLock`.
     #[test]
@@ -1273,10 +1314,20 @@ mod on_its_body {
     }
 
     /// `n` frames of `rm`'s step, kept as [`super::extrapolate_remote_units`] keeps them.
-    fn step(app: &mut App, mut rm: RemoteMotion, owner: MoverOwner, n: usize) -> RemoteMotion {
+    fn step(app: &mut App, rm: RemoteMotion, owner: MoverOwner, n: usize) -> RemoteMotion {
+        step_by(app, rm, owner, vec![FRAME; n])
+    }
+
+    /// `rm`'s step over each of `frames` in turn.
+    fn step_by(
+        app: &mut App,
+        mut rm: RemoteMotion,
+        owner: MoverOwner,
+        frames: Vec<Duration>,
+    ) -> RemoteMotion {
         app.world_mut()
             .run_system_once(move |world: MoverWorld| {
-                for _ in 0..n {
+                for &frame in &frames {
                     let r = reckon(
                         Entity::PLACEHOLDER,
                         &rm,
@@ -1284,7 +1335,7 @@ mod on_its_body {
                         rm.flags,
                         owner,
                         false,
-                        FRAME,
+                        frame,
                         Some(&world),
                     );
                     rm.body = r.body;
@@ -1321,6 +1372,27 @@ mod on_its_body {
             "the landing ended the body's fall"
         );
         assert_eq!(rm.vertical_velocity, 0.0, "a landed body falls no more");
+    }
+
+    /// The tick runs whole ms (`0x61662f`): a frame under one moves nothing and its fraction
+    /// carries, so two 0.6 ms frames move a runner one ms of its run, no more and no less.
+    #[test]
+    fn a_remote_runs_whole_ms_and_carries_the_rest() {
+        let mut app = world_from_profile(&[(-20.0, 0.0), (20.0, 0.0)]);
+        let sub = Duration::from_micros(600);
+        let rm = step_by(
+            &mut app,
+            mover(move_flags::FORWARD, [0.0; 3]),
+            PLAYER,
+            vec![sub],
+        );
+        assert_eq!(rm.wow_pos[0], 0.0, "under a ms nothing steps");
+        let rm = step_by(&mut app, rm, PLAYER, vec![sub]);
+        assert!(
+            (rm.wow_pos[0] - 0.007).abs() < 1.0e-5,
+            "1.2 ms runs 1 ms at 7 yd/s: {}",
+            rm.wow_pos[0]
+        );
     }
 
     /// A unit no player drives (feared, charmed, confused: `0x5fa550` false) steps with 2.0, not
