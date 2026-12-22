@@ -533,25 +533,21 @@ pub(in crate::net) fn reckon(
         let total = dt_s * 1000.0 + carry;
         let ms = total.floor().max(0.0);
         let carry_out = total - ms;
-        let r = crate::player::mover::resolve_body(&mut body, world, disp, ms as i32, mask, water);
-        // Deviation: over a world not loaded yet (the query's gate refused), the reference skips
-        // the time (`0x615ae0`) and the mover stands; here it keeps its flags' advance, because
-        // benilla streams terrain later than the reference loads it, and a remote frozen at a
-        // tile's edge would read wrong to every listener of its position.
-        if !r.gated {
-            let resolved = body.st.pos;
-            held = (intended[0] - resolved[0]).hypot(intended[1] - resolved[1]);
-            pos = resolved;
-            vertical_velocity = if body.st.flags & move_flags::FALLING != 0 {
-                -crate::player::mover::reference_fall_speed(&body.st)
-            } else {
-                0.0
-            };
-            kept = Some(RemoteBody {
-                body,
-                carry_ms: carry_out,
-            });
-        }
+        // A pass whose world query fails, over a world not loaded, skips the time left
+        // (`0x634154` → `0x615ae0`, `0x6342a3`): the mover stands where it got to.
+        crate::player::mover::resolve_body(&mut body, world, disp, ms as i32, mask, water);
+        let resolved = body.st.pos;
+        held = (intended[0] - resolved[0]).hypot(intended[1] - resolved[1]);
+        pos = resolved;
+        vertical_velocity = if body.st.flags & move_flags::FALLING != 0 {
+            -crate::player::mover::reference_fall_speed(&body.st)
+        } else {
+            0.0
+        };
+        kept = Some(RemoteBody {
+            body,
+            carry_ms: carry_out,
+        });
     }
     Reckoned {
         pos,
@@ -1384,5 +1380,22 @@ mod on_its_body {
             "a creature: nobody drives it, and its ghost bit is no player's"
         );
         assert_eq!(super::owner_of(None, |_| None), PLAYER, "no descriptor yet");
+    }
+
+    /// Over a world not loaded the step's world query fails, and the reference skips the time
+    /// (`0x634154` → `0x615ae0`): a running remote stands where it was.
+    #[test]
+    fn an_unloaded_world_leaves_a_running_remote_where_it_was() {
+        let mut app = world_from_profile(&[(-20.0, 0.0), (20.0, 0.0)]);
+        app.insert_resource(benilla_world::terrain_stream::TerrainResidency::with_tiles(
+            [],
+        ));
+        let rm = step(
+            &mut app,
+            mover(move_flags::FORWARD, [3.0, 0.0, 0.0]),
+            PLAYER,
+            30,
+        );
+        assert_eq!(rm.wow_pos, [3.0, 0.0, 0.0], "no tile under it is resident");
     }
 }
