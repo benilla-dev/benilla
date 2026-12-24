@@ -616,9 +616,12 @@ pub(super) fn drive_animations(
             drv.jump_arc = mv.vertical_speed > JUMP_ARC_MIN_UP;
         }
         // The arc's own plays, made past the chain and so past stand state 9 and a Birth's flag:
-        // JumpStart (`0x60e4dd`), Fall at its latch (`0x602c5a`) and the land pick (`0x602c60`). A
-        // stand state that moves in or out of 9 plays over the arc in turn (`0x612832`,
-        // `0x612856`), and a finished landing re-picks (`0x5fc45a`).
+        // JumpStart (`0x60e4dd`), Fall at its latch (`0x602c5a`) and the land pick (`0x602c60`).
+        // Each ends a Birth, and holds over state 9 until something re-picks: a finished landing
+        // (`0x5fc45a`), or at once the handler of a relayed move applied on arrival (`0x60182e`),
+        // though not the drain of a queued one (`0x615ed1`, `0x615eb0`). Every relayed move plays
+        // here as a queued one. A stand state that moves in or out of 9 plays over the arc in turn
+        // (`0x612832`, `0x612856`).
         let arc = select::arc_special(&mv, drv.jump_arc);
         let last_arc = drv.last_arc.replace(arc);
         let arc_play = !mounted
@@ -716,13 +719,12 @@ pub(super) fn drive_animations(
 
         // The mount transition arms bone 0's primary through op4 `0x7121a0`: the build `0x607b44`
         // plays 91 Mount with a cross-fade, the teardown `0x607ce0` plays 0 Stand without one.
-        // Last writer wins, so it displaces a full-body one-shot mid-clip (the mount summon's
-        // SpellCastOmni, armed while still unmounted). The key-bone overlay rides it untouched;
+        // Last writer wins, so it displaces whatever holds the bone mid-clip: a full-body one-shot
+        // (the mount summon's SpellCastOmni, armed while still unmounted), a pose, a stand-up, or a
+        // Birth, whose flag that clears (`0x5fca4c`). The key-bone overlay rides it untouched;
         // while mounted `0x5fe803`–`0x5fe816` re-pins 91 on every play, rendered by the gait pin.
         if mount_edge {
-            if matches!(drv.mode, Mode::Swing { .. }) {
-                drv.mode = Mode::Gait;
-            }
+            drv.mode = Mode::Gait;
             if mounted {
                 // Only the build blends (`0x607b35 push 0x1`), and a blended arm snapshots into the
                 // secondary (`0x7125d9`), evicting a full-body wound; the teardown skips that copy

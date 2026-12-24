@@ -67,7 +67,8 @@ pub(crate) const LAND: u16 = 200;
 /// Stand state 9, underground: its resolver `0x5fd050` is second in the chain, ahead of the
 /// airborne hold and locomotion, and plays an id only where the model has it (`0x5fd0b8`). Entering
 /// it plays Submerge and leaving it Birth ([`super::LastStandState`]). A jump, a latched fall and a
-/// landing ask no resolver (`0x60e4dd`, `0x602c5a`, `0x602c60`), so they play over all three.
+/// landing's clip ask no resolver (`0x60e4dd`, `0x602c5a`, `0x602c60`): each ends a Birth for good,
+/// and plays over the other two until the next re-pick.
 pub(super) const SUBMERGED: u8 = 9;
 /// Birth (127).
 pub(super) const BIRTH: u16 = 127;

@@ -2892,6 +2892,44 @@ fn the_mount_transition_takes_bone_0_back_from_a_full_body_one_shot() {
     assert_eq!(playing(&app), Some(0), "back on its own feet, standing");
 }
 
+/// The mount arm (`0x607b44`) asks no pick, so it plays over a Birth, whose flag would claim one,
+/// over a pose, with no stand-up, and over a stand-up already begun.
+#[test]
+fn the_mount_arm_cuts_a_birth_and_a_stand_up() {
+    /// `UNIT_FIELD_MOUNTDISPLAYID` (index 133).
+    const FIELD_MOUNTDISPLAYID: u16 = 133;
+    let mut app = app();
+    let ids = [91, 96, 97, 98, 127];
+    let mount = |app: &mut App, unit: Entity, stand: u32| {
+        let fields = alive(&[(FIELD_MOUNTDISPLAYID, 2404), (STAND_BYTES, stand)]);
+        app.world_mut()
+            .entity_mut(unit)
+            .insert(crate::net::ObjectStore(fields));
+        app.update();
+        on_bone_0(app, unit)
+    };
+
+    let born = burrower(&mut app, &ids, LastStandState::SPAWNED, alive(&[]));
+    app.update();
+    assert_eq!(on_bone_0(&app, born), Some(127));
+    assert_eq!(mount(&mut app, born, 0), Some(91), "over a Birth");
+
+    let sitting = || alive(&[(STAND_BYTES, 1)]);
+    let seated = burrower(&mut app, &ids, LastStandState::default(), sitting());
+    app.update();
+    assert!(matches!(on_bone_0(&app, seated), Some(96 | 97)));
+    assert_eq!(mount(&mut app, seated, 1), Some(91), "over a pose");
+
+    let rising = burrower(&mut app, &ids, LastStandState::default(), sitting());
+    app.update();
+    app.world_mut()
+        .entity_mut(rising)
+        .insert(crate::net::ObjectStore(alive(&[(STAND_BYTES, 0)])));
+    app.update();
+    assert_eq!(on_bone_0(&app, rising), Some(98));
+    assert_eq!(mount(&mut app, rising, 0), Some(91), "over a stand-up");
+}
+
 /// The mount watcher's two op4 `0x7121a0` calls differ in one literal: the build cross-fades
 /// (`0x607b35 push 0x1`), the teardown cuts (`0x607d1c push 0x0`), seen in the outgoing weight.
 #[test]
@@ -5119,6 +5157,29 @@ fn a_jump_a_latched_fall_and_a_landing_cut_a_birth() {
     let falling = born(&mut app, far);
     assert_eq!(step(&mut app, falling, far), Some(127), "begun mid-fall");
     assert_eq!(step(&mut app, falling, still), Some(39), "the landing");
+
+    // One jump running into the next, FALLING up throughout.
+    let jumper = born(&mut app, arc(0, 7.96));
+    assert_eq!(
+        step(&mut app, jumper, arc(0, -1.0)),
+        Some(127),
+        "the way down"
+    );
+    assert_eq!(step(&mut app, jumper, arc(0, 7.96)), Some(37), "a relaunch");
+
+    // A backward or a walking landing plays nothing of its own but re-picks (`0x602c82`), and the
+    // Birth's flag claims the pick.
+    for flags in [
+        move_flags::BACKWARD,
+        move_flags::FORWARD | move_flags::WALK_MODE,
+    ] {
+        let falling = born(&mut app, far);
+        let landed = MovementState {
+            flags,
+            ..Default::default()
+        };
+        assert_eq!(step(&mut app, falling, landed), Some(127), "{flags:#x}");
+    }
 
     let falling = born(&mut app, far);
     advance(&mut app, 1100);
