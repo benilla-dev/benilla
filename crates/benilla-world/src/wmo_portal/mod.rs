@@ -633,7 +633,7 @@ pub(crate) struct GroupPvs {
     pub(crate) iters: u32,
 }
 
-/// One step on the walk's stack: the group to enter, the group it was entered from (so the entry
+/// One step of the walk: the group to enter, the group it was entered from (so the entry
 /// portal is never re-crossed), the screen rect, the depth, and whether the path kept an unbroken
 /// interior chain from the seed.
 type Step = (usize, usize, Rect, u32, bool);
@@ -662,34 +662,58 @@ struct Flood<'a> {
     iters: u32,
 }
 
+/// A group the walk is in: its [`Step`], with the interior chain as it goes on past it, and the
+/// refs it has still to cross.
+struct Visit {
+    step: Step,
+    refs: std::ops::Range<usize>,
+}
+
 impl Flood<'_> {
-    /// Drain `stack`, entering each step's group and crossing its portals. `record_windows` is the
-    /// client's inside-leg flag `[0xcde5ac]`, set for Pass 1 only (`0x6b3b47`, cleared `0x6b3c1a`),
-    /// and the push is guarded on it (`0x6b4511`).
-    fn walk<T: FloodTrace>(&mut self, stack: &mut Vec<Step>, record_windows: bool, trace: &mut T) {
+    /// Draw a step's group. `None` where the walk goes no further.
+    fn enter(&mut self, (g, came, rect, depth, chain): Step) -> Option<Visit> {
+        let model = self.model;
+        let nav = &model.group_nav;
+        self.iters += 1;
+        if self.iters > MAX_ITERS || g >= nav.len() {
+            return None;
+        }
+        self.visible[g] = true;
+        // The chain breaks past an exterior or exterior-lit group, where the anchor clears
+        // (`0x6b424f` → `0x6b42c6`).
+        let chain = chain && nav[g].flags & (EXTERIOR | EXTERIOR_LIT) == 0;
+        // The interior fog, ORed over paths: an unbroken interior chain, and a true interior
+        // group, since the drawer router (`0x6b3fe8`, `flags & 0x48`) sends any other to
+        // `0x6b4f10`, which pushes no fog, the seed's own group included.
+        self.interior_fog[g] |= chain;
+        if depth >= DEPTH_CAP {
+            return None;
+        }
+        let start = nav[g].ref_start as usize;
+        let end = (start + nav[g].ref_count as usize).min(model.portal_refs.len());
+        Some(Visit {
+            step: (g, came, rect, depth, chain),
+            refs: start..end,
+        })
+    }
+
+    /// Walk from each root in turn, through each portal before the group's next one is tried (the
+    /// recursion is inside the loop, `0x6b4639`), so the windows come in the reference's order.
+    /// `record_windows` is the client's inside-leg flag `[0xcde5ac]`, set for Pass 1 only
+    /// (`0x6b3b47`, cleared `0x6b3c1a`), and the push is guarded on it (`0x6b4511`).
+    fn walk<T: FloodTrace>(&mut self, roots: &[Step], record_windows: bool, trace: &mut T) {
         let model = self.model;
         let nav = &model.group_nav;
         let eye_local = self.eye_local;
-        while let Some((g, came, rect, depth, chain)) = stack.pop() {
-            self.iters += 1;
-            if self.iters > MAX_ITERS || g >= nav.len() {
-                continue;
-            }
-            self.visible[g] = true;
-            // The interior fog, ORed over paths: an unbroken interior chain, and a true interior
-            // group, since the drawer router (`0x6b3fe8`, `flags & 0x48`) sends any other to
-            // `0x6b4f10`, which pushes no fog, the seed's own group included.
-            self.interior_fog[g] |= chain && nav[g].flags & (EXTERIOR | EXTERIOR_LIT) == 0;
-            if depth >= DEPTH_CAP {
-                continue;
-            }
-            let nav_g = &nav[g];
-            // The chain breaks past an exterior or exterior-lit group, where the anchor clears
-            // (`0x6b424f` → `0x6b42c6`).
-            let chain_on = chain && nav_g.flags & (EXTERIOR | EXTERIOR_LIT) == 0;
-            let start = nav_g.ref_start as usize;
-            let end = (start + nav_g.ref_count as usize).min(model.portal_refs.len());
-            for r in &model.portal_refs[start..end] {
+        let mut path: Vec<Visit> = Vec::new();
+        for &root in roots {
+            path.extend(self.enter(root));
+            while let Some(visit) = path.last_mut() {
+                let (g, came, rect, depth, chain_on) = visit.step;
+                let Some(r) = visit.refs.next().and_then(|i| model.portal_refs.get(i)) else {
+                    path.pop();
+                    continue;
+                };
                 let neighbour = r.group as usize;
                 // Never re-cross the entry portal, and skip the "no group" sentinel.
                 if r.group == u16::MAX || neighbour == came {
@@ -754,7 +778,7 @@ impl Flood<'_> {
                         }
                     }
                 }
-                stack.push((neighbour, g, inter, depth + 1, chain_on));
+                path.extend(self.enter((neighbour, g, inter, depth + 1, chain_on)));
             }
         }
     }
@@ -786,7 +810,7 @@ fn compute_pvs_traced<T: FloodTrace>(
     // Seed: the down-ray's set, each an independent full-screen root (the client appends both to
     // the containing-group set `0xc7cd88` and visits each, `0x6b3bd4`–`0x6b3c10`). Over no surface
     // or an exterior one, the outside leg seeds every EXTERIOR group full-screen.
-    let mut stack: Vec<Step> = Vec::new();
+    let mut roots: Vec<Step> = Vec::new();
     let seeds = down_ray_seeds(model, eye_local, terrain_z);
     trace.seed(seeds);
     // The inside-leg flag `[0xcde5ac]`: Pass 1 of `0x6b3b20` alone records windows, and
@@ -799,9 +823,9 @@ fn compute_pvs_traced<T: FloodTrace>(
         .is_some_and(|n| n.flags & EXTERIOR == 0);
     match seeds.in_group {
         Some(c) => {
-            stack.push((c, usize::MAX, FULL_SCREEN, 0, true));
+            roots.push((c, usize::MAX, FULL_SCREEN, 0, true));
             if let Some(a) = seeds.across {
-                stack.push((a, usize::MAX, FULL_SCREEN, 0, true));
+                roots.push((a, usize::MAX, FULL_SCREEN, 0, true));
             }
         }
         None => {
@@ -809,13 +833,13 @@ fn compute_pvs_traced<T: FloodTrace>(
             // `0x69de20` bails on `[0xc7b748] == 0`).
             for (gi, g) in nav.iter().enumerate() {
                 if g.flags & EXTERIOR != 0 {
-                    stack.push((gi, usize::MAX, FULL_SCREEN, 0, false));
+                    roots.push((gi, usize::MAX, FULL_SCREEN, 0, false));
                 }
             }
         }
     }
     // Pass 1, the interior flood (`0x6b3bd4..0x6b3c10`), the only run that records windows.
-    flood.walk(&mut stack, inside_leg, trace);
+    flood.walk(&roots, inside_leg, trace);
 
     // Pass 2, the deferred-window replay (`0x6b3c73..0x6b3d6f`): skipped with an empty worklist
     // (`0x6b3c87`), so a sealed room draws no exterior shell. Per window, each `0x8` group inside a
@@ -845,7 +869,7 @@ fn compute_pvs_traced<T: FloodTrace>(
                 roots.push((gi, usize::MAX, *rect, 0, false));
             }
         }
-        flood.walk(&mut roots, false, trace);
+        flood.walk(&roots, false, trace);
     }
     flood.windows = worklist;
 
@@ -1468,6 +1492,57 @@ mod tests {
         }
     }
 
+    /// The windows come in the order the reference stores them, each portal walked through before
+    /// the next is tried (`0x6b4639`): the one beyond the first doorway, then the room's second.
+    #[test]
+    fn a_window_beyond_the_first_portal_comes_before_the_second_portals_own() {
+        let door = |x: f32, y: f32| {
+            [
+                [x, y - 0.5, 0.0],
+                [x, y + 0.5, 0.0],
+                [x, y + 0.5, 2.0],
+                [x, y - 0.5, 2.0],
+            ]
+        };
+        let info = |start_vertex: u16, x: f32| WmoPortalInfo {
+            start_vertex,
+            count: 4,
+            plane: [1.0, 0.0, 0.0, -x],
+        };
+        let to = |portal: u16, group: u16| WmoPortalRef {
+            portal,
+            group,
+            side: -1,
+        };
+        let mut model = doorway_model();
+        // g0 opens on g1, a room, by p0 and on the exterior g3 beside it by p2; g1 on g2 by p1.
+        model.portal_vertices = [door(0.0, 0.0), door(6.0, 0.0), door(0.0, 1.5)].concat();
+        model.portal_infos = vec![info(0, 0.0), info(4, 6.0), info(8, 0.0)];
+        model.portal_refs = vec![to(0, 1), to(2, 3), to(1, 2)];
+        model.group_nav[0].ref_count = 2;
+        model.group_nav[1].flags = 0x2000;
+        (model.group_nav[1].ref_start, model.group_nav[1].ref_count) = (2, 1);
+        for g in 2..5 {
+            model.group_nav[g].ref_count = 0;
+        }
+        let view = Mat4::look_at_rh(
+            bevy::math::Vec3::new(0.0, 1.0, 3.0),
+            bevy::math::Vec3::new(0.0, 1.0, -10.0),
+            bevy::math::Vec3::Y,
+        );
+        let clip = Mat4::perspective_rh(0.9, 16.0 / 9.0, 0.1, 1000.0) * view;
+        let eye = [-3.0, 0.0, 1.0];
+        let pvs = compute_pvs_traced(&model, eye, None, &clip, &Affine3A::IDENTITY, &mut ());
+        let centres: Vec<f32> = pvs.windows.iter().map(|w| (w[0] + w[2]) * 0.5).collect();
+        assert_eq!(centres.len(), 2, "{centres:?}");
+        assert!(
+            centres[0].abs() < 0.01,
+            "the far doorway, dead ahead: {centres:?}"
+        );
+        assert!(centres[1].abs() > 0.1, "the one beside it: {centres:?}");
+        assert!(pvs.reaches[0] > pvs.reaches[1], "{:?}", pvs.reaches);
+    }
+
     /// A bare model with one vertical doorway portal in the WoW x=0 plane, y and z in [-1,1].
     fn portal_model() -> WmoModel {
         WmoModel {
@@ -1499,6 +1574,7 @@ mod tests {
             doodads: Vec::new(),
             doodad_sets: Vec::new(),
             lights: Vec::new(),
+            bounds: [[0.0; 3]; 2],
             group_bounds: Vec::new(),
             group_own_boxes: Vec::new(),
             group_footprints: Vec::new(),

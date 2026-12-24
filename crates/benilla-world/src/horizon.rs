@@ -28,7 +28,8 @@
 //!
 //! Deviation: every chunk adds all nine vertices of a row, level 3's, because every chunk here
 //! draws at level 3; the reference takes every second one past `lodDist`, where it also draws the
-//! coarser mesh.
+//! coarser mesh. So a far edge can stand higher here, by at most the height it has over the coarser
+//! one's lower end, and hide a little more; it never stands above the ground drawn.
 
 use benilla_assets::coords::wow_to_bevy;
 use benilla_assets::AdtTile;
@@ -320,8 +321,11 @@ impl WindowWalk {
     }
 }
 
-/// A map object placement's world box, MODF's extents (the def's `+0x44`, `0x695854`), on the entity
-/// its parts name: its portal instance, or its first part where it has none.
+/// A map object placement's world box, the def's `+0x44`, on the entity its parts name: its portal
+/// instance, or its first part where it has none. MODF's extents at first (`0x695854`), then the
+/// model's own, placed (`0x698aa2`), grown by each doodad's as it loads (`0x698b4a` →
+/// `0x698b70`), so a chimney's smoke is part of the building. Here it is the union of all three,
+/// which hides no more.
 #[derive(Component, Clone, Copy, PartialEq, Debug)]
 pub(crate) struct PlacementBox {
     pub min: Vec3,
@@ -336,6 +340,13 @@ impl PlacementBox {
             min: a.min(b),
             max: a.max(b),
         }
+    }
+
+    /// Grow it by a placed model-local box.
+    pub(crate) fn cover(&mut self, placed: Transform, local: &Aabb) {
+        let (min, max) = world_box(&placed.into(), local);
+        self.min = self.min.min(min);
+        self.max = self.max.max(max);
     }
 }
 
@@ -386,8 +397,9 @@ impl Horizon {
         self.enforce && self.active()
     }
 
-    /// Hidden when at least one walk's window admits the box and every such walk hides it: the
-    /// reference draws an object from any window's walk that passes it.
+    /// Hidden when at least one walk's window admits the box and every such walk hides it. The
+    /// reference draws an object from the first window's walk that passes it, but skips a doodad in
+    /// the windows after one that hid it (`0x6837c4`, `0x68375b`), so this hides no more.
     fn every_walk_hides(&self, min: Vec3, max: Vec3, hides: impl Fn(&WindowWalk) -> bool) -> bool {
         let mut reached = false;
         for w in self.walks.iter().filter(|w| w.admits(min, max)) {
@@ -462,8 +474,10 @@ impl Horizon {
     }
 
     /// A net body, by the sphere round its box: with its room's building (`0x683592`), else as an
-    /// outdoor object (`0x6833d0`). The draw election and the animation gate both ask this, so a
-    /// body's draw and its pose agree.
+    /// outdoor object (`0x6833d0`). One on a building's exterior floor, a city street, is linked to
+    /// that group too (`0x6a8b3a`) and drawn from either pass (`0x698a05` files it in its own band),
+    /// so it is hidden only when both hide it. The draw election and the animation gate both ask
+    /// this, so a body's draw and its pose agree.
     pub fn hides_body(
         &self,
         gt: &GlobalTransform,
@@ -472,10 +486,13 @@ impl Horizon {
     ) -> bool {
         let (min, max) = world_box(gt, bound);
         let (center, radius) = ((min + max) * 0.5, (max - min).length() * 0.5);
-        match room.and_then(UnitWmoRoom::room) {
-            Some(room) => self.hides_sphere_in(room.instance, center, radius),
-            None => self.hides_sphere(center, radius),
+        if let Some(room) = room.and_then(UnitWmoRoom::room) {
+            return self.hides_sphere_in(room.instance, center, radius);
         }
+        self.hides_sphere(center, radius)
+            && room
+                .and_then(UnitWmoRoom::street)
+                .is_none_or(|building| self.hides_sphere_in(building, center, radius))
     }
 
     /// A world box, filed by its bounding sphere's nearest point. A liquid slot files by its
@@ -589,6 +606,8 @@ fn tile_boxes(tile: &AdtTile) -> TileBoxes {
 /// One chunk as the walk reads it.
 #[derive(Clone, Copy)]
 struct Chunk<'a> {
+    /// Its place in the frame's list, which [`Walk::drawn`] names it by.
+    index: usize,
     cell: TerrainCell,
     b: ChunkBox,
     /// The 145 vertices in WoW yards, stride-17 order.
@@ -601,6 +620,8 @@ struct Walk {
     hidden_cells: HashSet<TerrainCell>,
     /// Cells with a chunk drawn, or in view and not filed: another window's walk cannot hide them.
     shown_cells: HashSet<TerrainCell>,
+    /// The chunks drawn, by [`Chunk::index`].
+    drawn: Vec<usize>,
     stats: WalkStats,
 }
 
@@ -633,6 +654,7 @@ fn walk_from<'a>(
     let mut bands: Vec<Vec<Chunk>> = (0..BANDS).map(|_| Vec::new()).collect();
     // Per cell: a chunk drawn (or not filed, so not this walk's to hide), a chunk hidden.
     let mut cells: HashMap<TerrainCell, (bool, bool)> = HashMap::default();
+    let mut drawn = Vec::new();
     for ch in chunks {
         if ch.b.holes == ALL_HOLES || ch.positions.len() < 145 || !in_view(ch.b.min, ch.b.max) {
             continue;
@@ -657,6 +679,7 @@ fn walk_from<'a>(
                 continue;
             }
             seen.0 = true;
+            drawn.push(ch.index);
             if ch.b.holes != 0 {
                 continue;
             }
@@ -690,6 +713,7 @@ fn walk_from<'a>(
         snapshots,
         hidden_cells,
         shown_cells,
+        drawn,
         stats,
     }
 }
@@ -833,6 +857,7 @@ fn build_horizon(
                 Some(tile.chunks.iter().zip(&b.chunks).enumerate().filter_map(
                     move |(i, (c, b))| {
                         Some(Chunk {
+                            index: 0, // numbered below, over every tile
                             cell: TerrainCell::of_chunk(*key, i),
                             b: (*b)?,
                             positions: &c.positions,
@@ -841,7 +866,12 @@ fn build_horizon(
                 ))
             })
             .flatten()
+            .enumerate()
+            .map(|(index, chunk)| Chunk { index, ..chunk })
             .collect();
+        // The bands are filled once a frame and a chunk leaves its band as it is drawn
+        // (`0x683c61`-`0x683c9b`), so it adds its rows in the first window that draws it alone.
+        let mut left = vec![true; chunks.len()];
         let mut out = Horizon {
             enforce: inputs.mode == HorizonMode::Cull,
             ..Horizon::default()
@@ -853,9 +883,12 @@ fn build_horizon(
                 &view,
                 near,
                 view_dist.farclip - OCCLUDER_FAR_MARGIN,
-                chunks.iter().copied(),
+                chunks.iter().filter(|c| left[c.index]).copied(),
                 |min, max| sees(volume, min, max),
             );
+            for &index in &w.drawn {
+                left[index] = false;
+            }
             out.stats.chunks += w.stats.chunks;
             out.stats.chunks_hidden += w.stats.chunks_hidden;
             out.stats.occluders += w.stats.occluders;

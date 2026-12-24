@@ -38,6 +38,7 @@ fn chunk<'a>(cell: u8, positions: &'a [[f32; 3]], holes: u16) -> Chunk<'a> {
         .iter()
         .fold((pts[0], pts[0]), |(lo, hi), p| (lo.min(*p), hi.max(*p)));
     Chunk {
+        index: usize::from(cell),
         cell: TerrainCell { tile: (0, 0), cell },
         b: ChunkBox { min, max, holes },
         positions,
@@ -319,6 +320,48 @@ fn a_building_is_judged_window_by_window() {
     assert!(!h(vec![wall(1.0, 0)]).hides_sphere_in(other, deep, 2.0));
 }
 
+/// A body on a building's exterior floor is linked to that group as well as filed in its own band,
+/// and either pass draws it (`0x6a8b3a`, `0x698a05`): behind the ridge in its own band, it shows
+/// where the building's band stands before the ridge.
+#[test]
+fn a_body_on_a_buildings_street_shows_from_either_pass() {
+    let b = Entity::PLACEHOLDER;
+    let body = GlobalTransform::from_translation(Vec3::new(0.0, -50.0, -390.0));
+    let bound = Aabb::from_min_max(Vec3::splat(-0.5), Vec3::splat(0.5));
+    let street = UnitWmoRoom::on_street(b);
+    let hides = |from: usize| {
+        let h = Horizon::ridge(Vec3::ZERO, Vec3::NEG_Z, 0.1, from).with_building(
+            b,
+            Vec3::new(-20.0, -60.0, -400.0),
+            Vec3::new(20.0, 30.0, -100.0),
+        );
+        (
+            h.hides_body(&body, &bound, Some(&street)),
+            h.hides_body(&body, &bound, Some(&UnitWmoRoom::default())),
+        )
+    };
+    // The building files in band 2, the body in band 11.
+    assert_eq!(hides(5), (false, true), "the ridge between the two");
+    assert_eq!(hides(0), (true, true), "the ridge before both");
+}
+
+/// A doodad's box grows its building's (`0x698b70`), turned and scaled as placed.
+#[test]
+fn a_placed_doodad_grows_its_buildings_box() {
+    let mut whole = PlacementBox {
+        min: Vec3::ZERO,
+        max: Vec3::splat(10.0),
+    };
+    let smoke = Transform::from_xyz(5.0, 12.0, 5.0)
+        .with_rotation(Quat::from_rotation_y(std::f32::consts::FRAC_PI_2))
+        .with_scale(Vec3::splat(2.0));
+    let local = Aabb::from_min_max(Vec3::new(-1.0, 0.0, -4.0), Vec3::new(1.0, 3.0, 4.0));
+    whole.cover(smoke, &local);
+    let near = |a: Vec3, b: Vec3| a.distance(b) < 1e-4;
+    assert!(near(whole.min, Vec3::new(-3.0, 0.0, 0.0)), "{whole:?}");
+    assert!(near(whole.max, Vec3::new(13.0, 18.0, 10.0)), "{whole:?}");
+}
+
 /// [`build_horizon`] over one tile holding a 30 yd ridge 100 yd north of the eye, and a building
 /// behind it; returns the app and the building.
 fn ridge_app(furnished: bool) -> (App, Entity) {
@@ -408,6 +451,24 @@ fn an_unfurnished_tile_hides_nothing() {
     streamer.put_tile(key, handle, Entity::PLACEHOLDER, true);
     app.update();
     assert_eq!(hides(&app), (true, true));
+}
+
+/// A chunk leaves its band as it is drawn (`0x683c61`), so the ridge one window draws raises no
+/// horizon in the next, and what lies behind it shows there.
+#[test]
+fn a_ridge_drawn_in_one_window_hides_nothing_in_the_next() {
+    let (mut app, _) = ridge_app(true);
+    let mut through = |windows: usize| {
+        app.insert_resource(ExteriorWindows::Windows(vec![
+            [-1.0, -1.0, 1.0, 1.0];
+            windows
+        ]));
+        app.update();
+        let h = app.world().resource::<Horizon>();
+        (h.hides_sphere(BEHIND_THE_RIDGE, 2.0), h.stats.occluders)
+    };
+    assert_eq!(through(1), (true, 1));
+    assert_eq!(through(2), (false, 1));
 }
 
 /// The camera's own building is filed in no band (`0x6817c6`): nothing in it is hidden, from the

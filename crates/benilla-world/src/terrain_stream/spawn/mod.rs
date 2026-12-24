@@ -418,9 +418,10 @@ pub(super) fn spawn_loaded_placements(
                     // frame from `CameraInteriorClaim`. The horizon tests the placement's box alone.
                     let building = instance.or(ents.first().copied());
                     if let (Some(building), Some(b)) = (building, p.map_box) {
-                        commands
-                            .entity(building)
-                            .insert(crate::horizon::PlacementBox::from_wow(b));
+                        let mut whole = crate::horizon::PlacementBox::from_wow(b);
+                        let [a, c] = m.bounds.map(wow_to_bevy);
+                        whole.cover(p.transform, &Aabb::from_min_max(a.min(c), a.max(c)));
+                        commands.entity(building).insert(whole);
                     }
                     for e in &ents {
                         commands
@@ -571,6 +572,8 @@ pub(super) fn spawn_loaded_placements(
 
         // 2. Each WMO doodad prop as its M2 lands; its entities join `p.entities`.
         let portal_instance = p.portal_instance;
+        // The entity its `PlacementBox` is on, as the building's own spawn chose it.
+        let building = portal_instance.or(p.entities.first().copied());
         for d in &mut p.doodads {
             if d.spawned {
                 continue;
@@ -722,6 +725,15 @@ pub(super) fn spawn_loaded_placements(
             // skipped, as at the ADT site.
             let anim_root = host.as_ref().map(|h| h.root);
             let sphere = doodad_key(d.transform, center, radius);
+            if let (Some(building), Some(bound)) = (building, anim_bound) {
+                let placed = d.transform;
+                commands.queue(move |world: &mut World| {
+                    if let Some(mut whole) = world.get_mut::<crate::horizon::PlacementBox>(building)
+                    {
+                        whole.cover(placed, &bound);
+                    }
+                });
+            }
             if let (Some(instance), false) = (portal_instance, d.groups.is_empty()) {
                 for &entity in ents.iter().filter(|e| Some(**e) != anim_root) {
                     commands.entity(entity).insert((
