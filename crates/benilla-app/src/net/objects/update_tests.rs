@@ -1665,3 +1665,78 @@ fn only_a_new_objects_type_3_create_flags_it_spawned() {
     super::super::handlers::dispatch(world, super::wire(made(SEEN, EntityKind::Unit)));
     assert_eq!(flags(world, SEEN), (false, false), "shown before");
 }
+
+/// `UNIT_FIELD_BYTES_1`: the stand state in byte 0, the creep flag in byte 3.
+const BYTES_1: u16 = 138;
+
+/// A unit keeps its `+0xc1c` across a release, which only the constructor clears (`0x5fae56`),
+/// whichever block brings it back; a new object under its guid has none. A stand state that moved
+/// while it was away is stored by its watch (`0x612877`), whose plays the reactivation refuses
+/// (`0x5fe30d`).
+#[test]
+fn a_released_unit_keeps_its_last_stand_state() {
+    use crate::creature_anim::LastStandState;
+    let mut app = client();
+    let world = app.world_mut();
+    let under = [(ENTRY, 299), (BYTES_1, 9)];
+    let last = |world: &World| {
+        let e = world.resource::<GuidIndex>().0[&MOB];
+        world.get::<LastStandState>(e).copied()
+    };
+    let nine = Some(LastStandState::answered(9));
+    send(world, [unit(MOB, &under)]);
+    assert_eq!(last(world), None, "a new object: the driver's 0");
+    let e = world.resource::<GuidIndex>().0[&MOB];
+    world.entity_mut(e).insert(LastStandState::answered(9));
+
+    send(world, [out_of_range(&[MOB])]);
+    send(world, [unit(MOB, &under)]);
+    assert_eq!(last(world), nine, "a create block");
+    send(world, [out_of_range(&[MOB])]);
+    send(world, [values(MOB, &[(STAT0, 6)])]);
+    assert_eq!(last(world), nine, "a values block");
+    send(world, [out_of_range(&[MOB])]);
+    send(world, [SessionEvent::ObjectsNear(vec![MOB])]);
+    assert_eq!(last(world), nine, "a near-objects block");
+
+    send(world, [out_of_range(&[MOB])]);
+    send(world, [unit(MOB, &[(ENTRY, 299)])]);
+    let zero = Some(LastStandState::answered(0));
+    assert_eq!(last(world), zero, "came up while away: no Birth");
+    send(world, [out_of_range(&[MOB])]);
+    send(world, [values(MOB, &[(BYTES_1, 9)])]);
+    assert_eq!(last(world), nine, "went under while away: the hold");
+
+    super::super::handlers::dispatch(world, vec![SessionEvent::ObjectDestroyed(MOB)]);
+    send(world, [unit(MOB, &under)]);
+    assert_eq!(last(world), None, "a destroyed unit's next create is new");
+}
+
+/// A unit's slot 26 (`0x5f1ee0`) is asked as its create hook shows it (`0x613b04`) and as it is
+/// brought back (`0x61466e`), and never again: a server that clears the spawning flag before the
+/// model loads still gets no fade.
+#[test]
+fn a_units_fade_is_settled_as_it_is_shown() {
+    const FLAGS: u16 = 46;
+    let mut app = client();
+    let world = app.world_mut();
+    let at_once = |world: &World| {
+        let e = world.resource::<GuidIndex>().0[&MOB];
+        world.entity(e).contains::<super::ShownAtOnce>()
+    };
+    send(world, [unit(MOB, &[(ENTRY, 299), (FLAGS, 0x2)])]);
+    assert!(at_once(world), "spawning");
+    send(world, [values(MOB, &[(FLAGS, 0)])]);
+    assert!(at_once(world), "cleared since");
+    send(world, [out_of_range(&[MOB])]);
+    send(world, [values(MOB, &[(STAT0, 6)])]);
+    assert!(!at_once(world), "back, no longer spawning");
+    send(world, [values(MOB, &[(FLAGS, 0x2)])]);
+    assert!(!at_once(world), "flagged since");
+    send(world, [out_of_range(&[MOB])]);
+    send(world, [unit(MOB, &[(ENTRY, 299), (BYTES_1, 0x2 << 24)])]);
+    assert!(at_once(world), "back, creeping");
+    send(world, [out_of_range(&[MOB])]);
+    send(world, [values(MOB, &[(FLAGS, 0x8), (BYTES_1, 0)])]);
+    assert!(!at_once(world), "another flag");
+}

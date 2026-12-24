@@ -221,33 +221,18 @@ struct RigBuild {
     slot: u16,
 }
 
-/// `UNIT_FIELD_FLAGS` bit `0x2`, `UNIT_FLAG_SPAWNING` in vmangos.
-const UNIT_FLAG_SPAWNING: u32 = 0x2;
-
-/// Whether a new object shows at once instead of over two seconds. The appear fade takes no time
-/// when the object's slot 26 says no (`0x613b04`): a unit's does while it is spawning or creeps
-/// (`0x5f1ee0`), a mount's with its rider's. A game object that takes its Spawn sets its alpha
-/// again, over 0 ms (`0x5f4259`-`0x5f426d`), so a duel flag comes down in full view.
-fn appears_at_once(
-    kind: EntityKind,
+/// Whether a new game object shows at once instead of over two seconds: one that takes its Spawn
+/// sets its alpha again, over 0 ms (`0x5f4259`-`0x5f426d`), so a duel flag comes down in full view.
+/// Any other fades in here; in the reference an animated type's slot 26 is its handler's
+/// `[+0x10] != 0` (`0x5f85e0`, `0x5f37e0`), whose value at the create hook is not settled.
+fn spawns_in_view(
     store: Option<&ObjectStore>,
     spawned: bool,
     anims: Option<&benilla_assets::ModelAnimations>,
 ) -> bool {
-    let Some(ObjectStore(fields)) = store else {
-        return false;
-    };
-    match kind {
-        EntityKind::Unit | EntityKind::Player => {
-            fields.unit_flags() & UNIT_FLAG_SPAWNING != 0 || fields.unit_is_stealthed()
-        }
-        EntityKind::GameObject => {
-            spawned
-                && crate::go_anim::go_animates(fields.gameobject_type_id())
-                && anims.is_some_and(|a| a.owns(crate::go_anim::ANIM_SPAWN))
-        }
-        _ => false,
-    }
+    spawned
+        && store.is_some_and(|s| crate::go_anim::go_animates(s.0.gameobject_type_id()))
+        && anims.is_some_and(|a| a.owns(crate::go_anim::ANIM_SPAWN))
 }
 
 /// Attach a visual to each net entity without one, our own avatar included. The net bridge or the
@@ -288,7 +273,11 @@ pub(super) fn attach_entity_visuals(
     bones: Res<super::corpse::BonesModels>,
     // The geoset tables; absent, every geoset shows.
     characters: Option<Res<Characters>>,
-    stores: Query<&ObjectStore>,
+    // The units shown with no fade, by their slot 26 as they were created or brought back.
+    (stores, at_once): (
+        Query<&ObjectStore>,
+        Query<(), With<crate::net::ShownAtOnce>>,
+    ),
     // The character-skin build chain, nested for Bevy's 16-param system limit.
     skin_build: (
         Option<Res<SkinSections>>,
@@ -723,11 +712,11 @@ pub(super) fn attach_entity_visuals(
                 idle_aabb,
                 now,
                 // A fresh visual fades in; a rebuild (`Reattached`: a mount transition, a display
-                // swap) spawns steady, as does one that shows at once.
+                // swap) spawns steady, as does one that shows at once, a mount with its rider.
                 fade: if reattached
-                    || appears_at_once(
-                        net.kind,
-                        stores.get(mount_body.map_or(entity, |m| m.host)).ok(),
+                    || at_once.contains(mount_body.map_or(entity, |m| m.host))
+                    || spawns_in_view(
+                        stores.get(entity).ok(),
                         spawned,
                         dm.and_then(|m| m.animations.as_ref()),
                     ) {

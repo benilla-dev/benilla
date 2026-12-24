@@ -28,6 +28,7 @@ use super::super::{
     UnitSpeeds,
 };
 use super::{item_watch, object_create, object_move, CreateBlock, Landing, Scene};
+use crate::creature_anim::LastStandState;
 use crate::field_watch::{Notified, Sent};
 use crate::query_cache::Ask;
 use crate::transport::TransportRider;
@@ -106,6 +107,21 @@ pub(crate) struct ReleasePending;
 #[derive(Component)]
 pub(crate) struct SpawnCreate;
 
+/// A unit whose slot 26 said no when it was shown (`0x5f1ee0`): its appear fade takes no time. The
+/// create hook asks it (`0x613b04`), and so does a reactivation (`0x61466e`), whether or not the
+/// model has loaded; its fields moving later change nothing.
+#[derive(Component)]
+pub(crate) struct ShownAtOnce;
+
+/// `UNIT_FIELD_FLAGS` bit `0x2`, `UNIT_FLAG_SPAWNING` in vmangos.
+const UNIT_FLAG_SPAWNING: u32 = 0x2;
+
+/// Whether a unit's slot 26 says no (`0x5f1ee0`): it is spawning, or it creeps.
+fn shows_at_once(kind: EntityKind, fields: &ObjectFields) -> bool {
+    matches!(kind, EntityKind::Unit | EntityKind::Player)
+        && (fields.unit_flags() & UNIT_FLAG_SPAWNING != 0 || fields.unit_is_stealthed())
+}
+
 /// The display row a unit's records were resolved from (`+0xb34`, `0x60afb0`), which a new
 /// `UNIT_FIELD_DISPLAYID` is compared against (`0x60ae10`); `None` until its create hook resolves
 /// them, or with no display table loaded. It lives as long as the object, across a release.
@@ -170,6 +186,8 @@ enum Body {
         client_controlled: bool,
         /// A unit's resolved records, which its slot 3 compares (`0x5fbe28`).
         display: Option<HeldDisplay>,
+        /// A unit's `+0xc1c`, which only its constructor clears (`0x5fae56`).
+        last_stand: Option<LastStandState>,
         /// A transport's clock, which reactivation leaves (`0x464530` constructs nothing).
         anchor: Option<crate::transport::TransportAnchor>,
     },
@@ -315,9 +333,7 @@ fn spawn_flag(sc: &mut Scene, guid: u64, kind: Created) {
     };
     match kind {
         Created::World(EntityKind::Unit) => {
-            sc.commands
-                .entity(e)
-                .insert(crate::creature_anim::LastStandState::SPAWNED);
+            sc.commands.entity(e).insert(LastStandState::SPAWNED);
         }
         Created::World(EntityKind::GameObject) => {
             sc.commands.entity(e).insert(SpawnCreate);
@@ -391,24 +407,29 @@ fn on_object_create(In(ev): In<SessionEvent>, mut sc: Scene) {
             }),
         ) => {
             let moved = write_fields(&mut store, fields.clone());
-            let (pose, modes, (xp_awarded, controlled), display, kept_anchor) = match body {
-                Body::World {
-                    pose,
-                    modes,
-                    xp_awarded,
-                    client_controlled,
-                    display,
-                    anchor,
-                    ..
-                } => (
-                    Some(pose),
-                    modes,
-                    (xp_awarded, client_controlled),
-                    display,
-                    anchor,
-                ),
-                Body::Item { .. } => (None, None, (false, false), None, None),
-            };
+            // The block's fields are in before its slot 2 runs (`0x46613c`, `0x466150`).
+            let at_once = shows_at_once(kind, &store);
+            let (pose, modes, (xp_awarded, controlled), display, last_stand, kept_anchor) =
+                match body {
+                    Body::World {
+                        pose,
+                        modes,
+                        xp_awarded,
+                        client_controlled,
+                        display,
+                        last_stand,
+                        anchor,
+                        ..
+                    } => (
+                        Some(pose),
+                        modes,
+                        (xp_awarded, client_controlled),
+                        display,
+                        last_stand,
+                        anchor,
+                    ),
+                    Body::Item { .. } => (None, None, (false, false), None, None, None),
+                };
             // Only a unit takes the block's movement (`0x46638c`); any other type keeps its pose.
             let unit = matches!(kind, EntityKind::Unit | EntityKind::Player);
             let kept_pose = pose.filter(|_| !unit);
@@ -433,6 +454,12 @@ fn on_object_create(In(ev): In<SessionEvent>, mut sc: Scene) {
             }
             if let Some(display) = display {
                 sc.commands.entity(e).insert(display);
+            }
+            if let Some(last_stand) = last_stand {
+                sc.commands.entity(e).insert(last_stand);
+            }
+            if at_once {
+                sc.commands.entity(e).insert(ShownAtOnce);
             }
             sc.pass.reactivated.push(guid);
             sc.view_log.replaced(guid, None);
@@ -740,8 +767,10 @@ fn respawn(sc: &mut Scene, guid: u64, body: Body, store: ObjectFields, pose: Opt
             xp_awarded,
             client_controlled,
             display,
+            last_stand,
             anchor,
         } => {
+            let at_once = shows_at_once(kind, &store);
             let mut entity = sc.commands.spawn((
                 Guid(guid),
                 NetEntity {
@@ -772,6 +801,12 @@ fn respawn(sc: &mut Scene, guid: u64, body: Body, store: ObjectFields, pose: Opt
             }
             if let Some(display) = display {
                 entity.insert(display);
+            }
+            if let Some(last_stand) = last_stand {
+                entity.insert(last_stand);
+            }
+            if at_once {
+                entity.insert(ShownAtOnce);
             }
             if let Some(anchor) = anchor {
                 entity.insert(anchor);
@@ -1139,6 +1174,7 @@ fn release(sc: &mut Scene, guid: u64) {
                     xp_awarded: sc.xp_awarded.contains(e),
                     client_controlled: sc.client_controlled.contains(e),
                     display: sc.held_displays.get(e).ok().copied(),
+                    last_stand: sc.last_stands.get(e).ok().copied(),
                     anchor: sc.anchors.get(e).ok().copied(),
                 }
             };
@@ -1261,6 +1297,19 @@ fn notify(sc: &mut Scene, guid: u64, block: Notified, bridged: bool) {
     let Some(fields) = sc.stores.get(e).ok().map(|s| &s.0) else {
         return;
     };
+    // The stand state's watch on an object this packet brought back (`0x6049d0` → `0x6127b0`)
+    // stores the state and plays nothing.
+    if !bridged && matches!(kind, ObjectType::Unit | ObjectType::Player) {
+        let stand = block
+            .edges()
+            .find(|&(index, old, new)| {
+                index == benilla_protocol::field::FIELD_UNIT_BYTES_1 && (old ^ new) & 0xff != 0
+            })
+            .map(|(_, _, new)| LastStandState::answered(new as u8));
+        if let Some(stand) = stand {
+            sc.commands.entity(e).insert(stand);
+        }
+    }
     // The `GAMEOBJECT_STATE` watcher stores the state its state player arms from (`0x5f89e0`).
     if kind == ObjectType::GameObject {
         let state = block
@@ -1595,6 +1644,12 @@ fn create_hook(
     else {
         return;
     };
+    // Every unit's hook shows it by the base's (`0x5fb956` → `0x613af0`).
+    if matches!(kind, Created::World(kind) if shows_at_once(kind, &fields)) {
+        if let Some(&e) = sc.index.0.get(&guid) {
+            sc.commands.entity(e).insert(ShownAtOnce);
+        }
+    }
     match kind {
         Created::Item => request_item_record(sc, guid, &fields),
         Created::World(EntityKind::Player) => {

@@ -454,9 +454,10 @@ fn crowd_main_thread_cost() {
     );
 }
 
-/// A new object fades in over two seconds unless its slot 26 says no (`0x613b04`), which a unit's
-/// does while it spawns or creeps (`0x5f1ee0`). A game object that takes its Spawn shows at once
-/// (`0x5f426d`): one created with update type 3, of an animated type, whose model has the clip.
+/// A new object fades in over two seconds unless its slot 26 said no as it was created
+/// ([`crate::net::ShownAtOnce`]), whatever its fields say once the model is in. A game object that
+/// takes its Spawn shows at once (`0x5f426d`): one created with update type 3, of an animated type,
+/// whose model has the clip.
 #[test]
 fn a_spawning_object_shows_at_once_and_any_other_fades_in() {
     let Some(mut app) = app() else { return };
@@ -491,7 +492,7 @@ fn a_spawning_object_shows_at_once_and_any_other_fades_in() {
             benilla_formats::GameObjectCatalog::from_paths([(BODY, "a.mdx"), (PLAIN, "b.mdx")]),
             HashMap::from([(BODY, model(&[0, 145])), (PLAIN, model(&[0]))]),
         ));
-    let mut fades = |kind, display, pairs: &[(u16, u32)], spawned: bool| {
+    let mut fades = |kind, display, pairs: &[(u16, u32)], hook: bool| {
         let e = app
             .world_mut()
             .spawn((
@@ -505,10 +506,19 @@ fn a_spawning_object_shows_at_once_and_any_other_fades_in() {
                 Visibility::default(),
             ))
             .id();
-        if spawned {
-            app.world_mut()
-                .entity_mut(e)
-                .insert(crate::net::SpawnCreate);
+        // What the create hook left on it: a unit's slot 26, a game object's spawn flag.
+        match (kind, hook) {
+            (_, false) => {}
+            (EntityKind::Unit, _) => {
+                app.world_mut()
+                    .entity_mut(e)
+                    .insert(crate::net::ShownAtOnce);
+            }
+            _ => {
+                app.world_mut()
+                    .entity_mut(e)
+                    .insert(crate::net::SpawnCreate);
+            }
         }
         app.update();
         assert!(built(&app, e));
@@ -516,12 +526,12 @@ fn a_spawning_object_shows_at_once_and_any_other_fades_in() {
             .entity(e)
             .contains::<benilla_world::model_fade::UnitAppearFade>()
     };
-    // UNIT_FIELD_FLAGS (46) and UNIT_FIELD_BYTES_1 (138).
+    // UNIT_FIELD_FLAGS (46).
     let unit = EntityKind::Unit;
     assert!(fades(unit, BODY, &[], false));
-    assert!(fades(unit, BODY, &[(46, 0x8)], false), "another flag");
-    assert!(!fades(unit, BODY, &[(46, 0x2)], false), "spawning");
-    assert!(!fades(unit, BODY, &[(138, 0x2 << 24)], false), "creeping");
+    assert!(fades(unit, BODY, &[(46, 0x2)], false), "flagged since");
+    assert!(!fades(unit, BODY, &[(46, 0x2)], true), "spawning");
+    assert!(!fades(unit, BODY, &[], true), "its flag cleared since");
     // GAMEOBJECT_TYPE_ID (21): 16 a duel flag, 5 a type with no animation handler.
     let go = EntityKind::GameObject;
     assert!(!fades(go, BODY, &[(21, 16)], true), "a duel flag");
