@@ -59,6 +59,7 @@ pub(super) fn apply_model_visibility(
         Has<crate::exterior_cull::ExteriorScene>,
         Option<Ref<super::FarSideOfWater>>,
         Option<&crate::billboard::BillboardCard>,
+        Option<&crate::horizon::HorizonKey>,
     )>,
     // A building's MLIQ surfaces: a `WmoGroupVis` but no `ModelPart`, so none of the submesh
     // rules. A query here rather than a second writer, so a culled room's water goes with it.
@@ -122,6 +123,7 @@ pub(super) fn apply_model_visibility(
             exterior,
             far_side,
             card,
+            horizon_key,
         )| {
             if scene_still
                 && !unmarked.contains(&entity)
@@ -196,22 +198,22 @@ pub(super) fn apply_model_visibility(
             // (units, GameObjects) and the camera's own building are exempt.
             let own_building = group_vis.is_some_and(|gv| Some(gv.instance) == own_instance);
             let exterior_ok = !exterior || own_building || gate.admits(&xf, aabb);
-            // Exterior doodads by their sphere (`0x683700`), map objects by their box with flags 1
-            // (`0x6856c0`); per submesh, as the window gate tests them.
-            let behind = exterior_ok
-                && exterior
-                && !own_building
-                && horizon.active()
-                && aabb.is_some_and(|a| {
-                    let (min, max) = crate::horizon::world_box(&xf, a);
-                    match part.kind {
-                        ModelKind::Doodad => {
-                            horizon.hides_sphere((min + max) * 0.5, (max - min).length() * 0.5)
-                        }
-                        ModelKind::Wmo => horizon.hides_box(min, max, 1),
-                        _ => false,
+            // A map object by its placement's one verdict (`0x6856c0`), its doodads in that
+            // placement's band (`0x6838f0`), any other doodad in its own (`0x683700`). The horizon
+            // is last frame's, so the building entered this frame is exempted here.
+            let behind = exterior_ok && exterior && !own_building && horizon.active() && {
+                use crate::horizon::HorizonKey::{Building, Doodad};
+                match (group_vis.map(|gv| gv.instance), horizon_key) {
+                    (Some(b), Some(&Doodad { center, radius })) => {
+                        horizon.hides_sphere_in(b, center, radius)
                     }
-                });
+                    (Some(b), _) | (None, Some(&Building(b))) => horizon.hides_building(b),
+                    (None, Some(&Doodad { center, radius })) => {
+                        horizon.hides_sphere(center, radius)
+                    }
+                    (None, None) => false,
+                }
+            };
             if behind {
                 behind_horizon.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
@@ -296,8 +298,12 @@ pub(super) fn apply_model_visibility(
                 .get(gv.instance)
                 .ok()
                 .is_none_or(|inst| gv.drawn_by(inst));
-        // The same exterior-window term as the submesh walk.
-        let exterior_ok = !exterior || Some(gv.instance) == own_instance || gate.admits(xf, aabb);
+        // The same exterior-window and horizon terms as the submesh walk: no group of a building
+        // the horizon hides is visited.
+        let exterior_ok = !exterior
+            || Some(gv.instance) == own_instance
+            || gate.admits(xf, aabb)
+                && !(horizon.enforced() && horizon.hides_building(gv.instance));
         // A building's water rides the building's toggle: the reference's WMO liquid drain
         // `0x684cd0` gates on the "Map objects" bit `[0xc7b2a4] & 0x100`, while the three ADT
         // drains test the "Water" bit `0x1000000`. ADT liquid must not take this toggle.
@@ -534,42 +540,125 @@ mod tests {
         );
     }
 
-    /// A doodad and a map object below the horizon's line are hidden (`0x6837d5`, `0x68584e`); a
-    /// GameObject's parts follow its root, and nothing above the line is touched.
-    #[test]
-    fn a_placed_model_the_terrain_hides_is_not_drawn() {
+    /// The authority over `horizon`, with no camera and no window.
+    fn horizon_app(horizon: crate::horizon::Horizon) -> App {
         let mut app = App::new();
         app.init_resource::<DebugState>()
             .init_resource::<ViewDistance>()
             .init_resource::<crate::wmo_portal::ExteriorWindows>()
             .init_resource::<crate::wmo_portal::CameraInteriorClaim>()
             .init_resource::<super::super::FarSideTwins>()
-            .insert_resource(crate::horizon::Horizon::level_wall(
-                Vec3::ZERO,
-                Vec3::NEG_Z,
-                0.1,
-            ))
+            .insert_resource(horizon)
             .add_systems(Update, apply_model_visibility);
-        let mut part = |kind, y| {
-            app.world_mut()
-                .spawn((
-                    ModelPart {
-                        kind,
-                        blend: ModelBlend::Opaque,
-                    },
-                    GlobalTransform::from_translation(Vec3::new(0.0, y, -100.0)),
-                    Aabb::from_min_max(Vec3::splat(-1.0), Vec3::splat(1.0)),
-                    crate::exterior_cull::ExteriorScene,
-                    Visibility::Inherited,
-                ))
-                .id()
+        app
+    }
+
+    /// One exterior part of a 2 yd box at `at`.
+    fn placed_part(app: &mut App, kind: ModelKind, at: Vec3, bundle: impl Bundle) -> Entity {
+        app.world_mut()
+            .spawn((
+                ModelPart {
+                    kind,
+                    blend: ModelBlend::Opaque,
+                },
+                GlobalTransform::from_translation(at),
+                Aabb::from_min_max(Vec3::splat(-1.0), Vec3::splat(1.0)),
+                crate::exterior_cull::ExteriorScene,
+                Visibility::Inherited,
+                bundle,
+            ))
+            .id()
+    }
+
+    fn doodad(center: Vec3, radius: f32) -> crate::horizon::HorizonKey {
+        crate::horizon::HorizonKey::Doodad { center, radius }
+    }
+
+    fn rooms(instance: Entity) -> WmoGroupVis {
+        WmoGroupVis {
+            instance,
+            groups: std::sync::Arc::from([0u16].as_slice()),
+        }
+    }
+
+    /// A map doodad is hidden by its whole sphere (`0x6837d5`), never by one part's box: a low part
+    /// of a tall one draws, and so does a blob, which has no one sphere.
+    #[test]
+    fn a_doodad_below_the_horizon_is_hidden_whole() {
+        let mut app = horizon_app(crate::horizon::Horizon::level_wall(
+            Vec3::ZERO,
+            Vec3::NEG_Z,
+            0.1,
+        ));
+        let (low, high) = (Vec3::new(0.0, 0.0, -100.0), Vec3::new(0.0, 40.0, -100.0));
+        let mut part = |at, key| match key {
+            Some(key) => placed_part(&mut app, ModelKind::Doodad, at, doodad(key, 2.0)),
+            None => placed_part(&mut app, ModelKind::Doodad, at, ()),
         };
-        let low = [ModelKind::Doodad, ModelKind::Wmo].map(|k| part(k, 0.0));
-        let high = [ModelKind::Doodad, ModelKind::Wmo].map(|k| part(k, 40.0));
+        let hidden = [part(low, Some(low)), part(high, Some(low))];
+        let shown = [
+            part(low, Some(high)),
+            part(high, Some(high)),
+            part(low, None),
+        ];
         app.update();
-        let vis = |e: Entity| *app.world().entity(e).get::<Visibility>().unwrap();
-        assert_eq!(low.map(vis), [Visibility::Hidden; 2]);
-        assert_eq!(high.map(vis), [Visibility::Inherited; 2]);
+        assert!(hidden.iter().all(|&e| !drawn(&app, e)));
+        assert!(shown.iter().all(|&e| drawn(&app, e)));
+    }
+
+    /// A building whose box clears the horizon draws every group and prop its rooms admit, however
+    /// low (`0x6856c0`, then `0x685fc1` in its band); one hidden whole takes all of them, and its
+    /// pool, with it.
+    #[test]
+    fn a_building_takes_the_horizon_as_one() {
+        let (clear, hidden) = {
+            let mut world = World::new();
+            (world.spawn_empty().id(), world.spawn_empty().id())
+        };
+        // A ridge from band 5 (150 yd) on: the clear building starts nearer and stands above it.
+        let horizon = crate::horizon::Horizon::ridge(Vec3::ZERO, Vec3::NEG_Z, 0.1, 5)
+            .with_building(
+                clear,
+                Vec3::new(-20.0, -60.0, -400.0),
+                Vec3::new(20.0, 30.0, -100.0),
+            )
+            .with_building(
+                hidden,
+                Vec3::new(-20.0, -60.0, -400.0),
+                Vec3::new(20.0, 0.0, -300.0),
+            );
+        let mut app = horizon_app(horizon);
+        let deep = Vec3::new(0.0, -50.0, -390.0);
+        let parts = |app: &mut App, b: Entity| {
+            [
+                placed_part(app, ModelKind::Wmo, deep, rooms(b)),
+                placed_part(
+                    app,
+                    ModelKind::Wmo,
+                    deep,
+                    crate::horizon::HorizonKey::Building(b),
+                ),
+                placed_part(app, ModelKind::Doodad, deep, (rooms(b), doodad(deep, 2.0))),
+                placed_part(app, ModelKind::Doodad, deep, rooms(b)),
+                app.world_mut()
+                    .spawn((
+                        rooms(b),
+                        GlobalTransform::from_translation(deep),
+                        crate::exterior_cull::ExteriorScene,
+                        Visibility::Inherited,
+                    ))
+                    .id(),
+            ]
+        };
+        let shown = parts(&mut app, clear);
+        let gone = parts(&mut app, hidden);
+        app.update();
+        assert_eq!(shown.map(|e| drawn(&app, e)), [true; 5]);
+        assert_eq!(gone.map(|e| drawn(&app, e)), [false; 5]);
+        // The control: outdoors, the same doodad in its own band is hidden.
+        let outdoors = placed_part(&mut app, ModelKind::Doodad, deep, doodad(deep, 2.0));
+        app.update();
+        assert!(!drawn(&app, outdoors));
     }
 
     /// The reference's WMO liquid drain `0x684cd0` gates on the "Map objects" bit

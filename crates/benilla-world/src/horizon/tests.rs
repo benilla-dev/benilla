@@ -54,6 +54,7 @@ fn horizon_of(view: HorizonView, w: Walk) -> Horizon {
         enforce: true,
         hidden_cells: w.hidden_cells,
         stats: w.stats,
+        ..Horizon::default()
     }
 }
 
@@ -135,6 +136,8 @@ fn a_sphere_tops_out_at_its_centre_plus_its_radius() {
     // Below the radius gate, and nearer than 50: both visible.
     assert!(!sphere_hidden(&view, &buf, c, 1e-8));
     assert!(!sphere_hidden(&view, &buf, Vec3::new(0.0, 0.0, -40.0), 1.0));
+    // An M2 without bounds.
+    assert!(!sphere_hidden(&view, &buf, c, f32::INFINITY));
 }
 
 #[test]
@@ -142,7 +145,7 @@ fn an_inactive_horizon_hides_nothing() {
     let h = Horizon::default();
     assert!(!h.active());
     assert!(!h.hides_sphere(Vec3::new(0.0, -100.0, -500.0), 1.0));
-    assert!(!h.hides_box(Vec3::splat(-1.0), Vec3::splat(1.0), 0));
+    assert!(!h.hides_box(Vec3::splat(-1.0), Vec3::splat(1.0)));
     assert!(!h.hides_cell(&TerrainCell {
         tile: (0, 0),
         cell: 0
@@ -277,4 +280,162 @@ fn one_window_that_sees_an_object_shows_it() {
         ..wall(RESET)
     };
     assert!(h(vec![wall(0.1), right]).hides_sphere(low, 1.0));
+}
+
+/// A building one window sees is not hidden, and what stands in it is judged window by window: a
+/// walk that hides the building submits nothing in it, one that floods it tests in its band.
+#[test]
+fn a_building_is_judged_window_by_window() {
+    let b = Entity::PLACEHOLDER;
+    let (min, max) = (
+        Vec3::new(-20.0, -60.0, -400.0),
+        Vec3::new(20.0, 30.0, -100.0),
+    );
+    let deep = Vec3::new(0.0, -50.0, -390.0);
+    // The building files in band 2, by its sphere's nearest point, 92 yd off.
+    let wall = |slope: f32, from: usize| {
+        let mut h = Horizon::ridge(Vec3::ZERO, Vec3::NEG_Z, slope, from);
+        h.walks.remove(0)
+    };
+    let h = |walks: Vec<WindowWalk>| {
+        Horizon {
+            walks,
+            enforce: true,
+            ..Horizon::default()
+        }
+        .with_building(b, min, max)
+    };
+    let hides = |h: &Horizon| (h.hides_building(b), h.hides_sphere_in(b, deep, 2.0));
+    assert_eq!(hides(&h(vec![wall(1.0, 0)])), (true, true));
+    // Clear of a wall it stands above; the deep sphere is below it in the building's own band.
+    assert_eq!(hides(&h(vec![wall(0.1, 0)])), (false, true));
+    // The ridge stands past the building's band: neither is hidden.
+    assert_eq!(hides(&h(vec![wall(1.0, 3)])), (false, false));
+    // One window hides it and another shows it.
+    assert_eq!(hides(&h(vec![wall(1.0, 0), wall(1.0, 3)])), (false, false));
+    assert_eq!(hides(&h(vec![wall(1.0, 0), wall(0.1, 0)])), (false, true));
+    // A building not filed hides nothing.
+    let other = Entity::from_raw_u32(1).expect("a valid id");
+    assert!(!h(vec![wall(1.0, 0)]).hides_sphere_in(other, deep, 2.0));
+}
+
+/// [`build_horizon`] over one tile holding a 30 yd ridge 100 yd north of the eye, and a building
+/// behind it; returns the app and the building.
+fn ridge_app(furnished: bool) -> (App, Entity) {
+    let half = benilla_formats::CHUNK_SIZE / 2.0;
+    let tile = AdtTile {
+        shading: Vec::new(),
+        layer_array: Handle::default(),
+        alpha_array: Handle::default(),
+        shadow_array: Handle::default(),
+        doodads: Vec::new(),
+        wmos: Vec::new(),
+        chunks: vec![benilla_formats::ChunkMesh {
+            positions: flat_chunk(100.0 + benilla_formats::CHUNK_SIZE, half, 30.0),
+            normals: Vec::new(),
+            uvs: Vec::new(),
+            indices: Vec::new(),
+            holes: 0,
+            base_texture: None,
+            layer_textures: Vec::new(),
+            layer_effect_ids: Vec::new(),
+            alpha_map: None,
+            shadow: None,
+            pred_tex: [0; 64],
+            no_effect_doodad: [false; 64],
+            index_x: 0,
+            index_y: 0,
+            area_id: 0,
+            impassable: false,
+            liquids: Vec::new(),
+            doodad_uids: Vec::new(),
+        }],
+    };
+    let mut app = App::new();
+    app.insert_resource(HorizonMode::Cull)
+        .init_resource::<ExteriorWindows>()
+        .init_resource::<CameraInteriorClaim>()
+        .init_resource::<ViewDistance>()
+        .init_resource::<TerrainStreamer>()
+        .init_resource::<Assets<AdtTile>>()
+        .init_resource::<Horizon>()
+        .add_systems(Update, build_horizon);
+    app.world_mut().spawn((
+        WorldCamera,
+        GlobalTransform::IDENTITY,
+        Projection::Perspective(PerspectiveProjection {
+            fov: std::f32::consts::FRAC_PI_2,
+            aspect_ratio: 1.0,
+            near: 0.1,
+            far: 1000.0,
+            ..default()
+        }),
+    ));
+    let handle = app.world_mut().resource_mut::<Assets<AdtTile>>().add(tile);
+    let root = app.world_mut().spawn_empty().id();
+    app.world_mut()
+        .resource_mut::<TerrainStreamer>()
+        .put_tile((0, 0), handle, root, furnished);
+    let building = app
+        .world_mut()
+        .spawn(PlacementBox::from_wow([
+            [290.0, -5.0, 0.0],
+            [310.0, 5.0, 10.0],
+        ]))
+        .id();
+    app.update();
+    (app, building)
+}
+
+const BEHIND_THE_RIDGE: Vec3 = Vec3::new(0.0, 5.0, -300.0);
+
+/// A tile whose cells are not all up draws no whole hill, so it hides nothing until they are, and
+/// the walk notices the change on its own.
+#[test]
+fn an_unfurnished_tile_hides_nothing() {
+    let (mut app, building) = ridge_app(false);
+    let hides = |app: &App| {
+        let h = app.world().resource::<Horizon>();
+        assert!(h.active());
+        (
+            h.hides_sphere(BEHIND_THE_RIDGE, 2.0),
+            h.hides_building(building),
+        )
+    };
+    assert_eq!(hides(&app), (false, false));
+    let mut streamer = app.world_mut().resource_mut::<TerrainStreamer>();
+    let (key, handle) = ((0, 0), streamer.test_handle((0, 0)));
+    streamer.put_tile(key, handle, Entity::PLACEHOLDER, true);
+    app.update();
+    assert_eq!(hides(&app), (true, true));
+}
+
+/// The camera's own building is filed in no band (`0x6817c6`): nothing in it is hidden, from the
+/// frame the claim lands.
+#[test]
+fn the_cameras_own_building_is_never_filed() {
+    let (mut app, building) = ridge_app(true);
+    let body = GlobalTransform::from_translation(BEHIND_THE_RIDGE);
+    let bound = Aabb::from_min_max(Vec3::splat(-0.5), Vec3::splat(0.5));
+    let room = crate::wmo_portal::WmoRoom {
+        instance: building,
+        group: 0,
+    };
+    let hides = |app: &App| {
+        let h = app.world().resource::<Horizon>();
+        assert!(h.enforced());
+        (
+            h.hides_building(building),
+            h.hides_body(&body, &bound, Some(&UnitWmoRoom::claimed(room))),
+            h.hides_body(&body, &bound, None),
+        )
+    };
+    assert_eq!(hides(&app), (true, true, true), "seen from outside it");
+    app.world_mut().resource_mut::<CameraInteriorClaim>().0 =
+        Some(crate::wmo_portal::InteriorClaim {
+            room,
+            exterior_visible: true,
+        });
+    app.update();
+    assert_eq!(hides(&app), (false, false, true), "the camera inside it");
 }

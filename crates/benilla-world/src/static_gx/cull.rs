@@ -108,6 +108,10 @@ fn spawn_exile(commands: &mut Commands, f: &GxFader, alpha: f32, admitted: bool)
                 blend: b.blend.clone(),
             },
             crate::exterior_cull::ExteriorScene,
+            crate::horizon::HorizonKey::Doodad {
+                center: f.center,
+                radius: f.radius,
+            },
             // The placement's own identity: the pick names it alike whichever lane draws it.
             (*f.object).clone(),
         ));
@@ -333,13 +337,8 @@ pub(super) fn cull_cells(
     let no_horizon = crate::horizon::Horizon::default();
     let horizon = horizon.as_deref().unwrap_or(&no_horizon);
     let (mut h_cells, mut h_groups) = (0usize, 0usize);
-    // A region's world box below the horizon: counted, and skipped when enforced.
-    let behind = |origin: Vec3, aabb: &bevy::camera::primitives::Aabb, flags, n: &mut usize| {
-        let (c, h) = (
-            origin + Vec3::from(aabb.center),
-            Vec3::from(aabb.half_extents),
-        );
-        let hidden = horizon.hides_box(c - h, c + h, flags);
+    // A draw below the horizon: counted, and skipped when enforced.
+    let skip = |hidden: bool, n: &mut usize| {
         *n += usize::from(hidden);
         hidden && horizon.enforced()
     };
@@ -368,10 +367,16 @@ pub(super) fn cull_cells(
             ) {
                 continue;
             }
-            // Deviation: the reference tests each doodad's sphere against the horizon (`0x683700` →
-            // `0x686000`), but this takes the cell's box because a retained cell is one batched
-            // draw of its 4×4 chunks' doodads. It only ever hides less.
-            if behind(draw.origin, &draw.aabb, 0, &mut h_cells) {
+            // Deviation: the reference tests each doodad's sphere against the horizon (`0x683700`,
+            // `0x6838f0`), but this takes a cell's box, and hides a building's prop set only when
+            // all its doodads are hidden, because each is one batched draw; the box hides less,
+            // save where a doodad's sphere, sized by the crossed lens terms (`0x6860db`,
+            // `0x6860e6`), reaches past it.
+            let half = Vec3::from(draw.aabb.half_extents);
+            if skip(
+                horizon.hides_box(center - half, center + half),
+                &mut h_cells,
+            ) {
                 continue;
             }
             // Distance² is non-negative, so its IEEE bits sort exactly like the value.
@@ -392,6 +397,7 @@ pub(super) fn cull_cells(
                 fog: vec![false; draw.sets.len()],
             };
             let mut any = false;
+            let building_hidden = horizon.hides_building(entity);
             for (set, aabb) in &draw.groups {
                 let Some(rooms) = draw.sets.get(usize::from(*set)) else {
                     continue;
@@ -425,8 +431,14 @@ pub(super) fn cull_cells(
                 {
                     continue;
                 }
-                // Group doodads take the horizon too (`0x6838f0`).
-                if Some(entity) != own && behind(draw.origin, aabb, 0, &mut h_groups) {
+                // Hidden with the building, or every doodad of the set in the building's band.
+                let hidden = building_hidden
+                    || draw.set_spheres.get(usize::from(*set)).is_some_and(|s| {
+                        !s.is_empty()
+                            && s.iter()
+                                .all(|&(c, r)| horizon.hides_sphere_in(entity, c, r))
+                    });
+                if skip(hidden, &mut h_groups) {
                     continue;
                 }
                 sel.drawn[usize::from(*set)] = true;
@@ -456,6 +468,7 @@ pub(super) fn cull_cells(
                 fog: vec![false; usize::from(max_group) + 1],
             };
             let mut any = false;
+            let building_hidden = horizon.hides_building(entity);
             for (group, aabb) in &draw.groups {
                 // The fog lane for every group, drawn or not, as for prop sets.
                 sel.fog[usize::from(*group)] = inst
@@ -491,8 +504,8 @@ pub(super) fn cull_cells(
                 {
                     continue;
                 }
-                // Per group, where the reference tests the placement's box (`0x6856c0`, flags 1).
-                if Some(entity) != own && behind(draw.origin, aabb, 1, &mut h_groups) {
+                // The placement's one verdict (`0x68584e`): a flooded group is not tested again.
+                if skip(building_hidden, &mut h_groups) {
                     continue;
                 }
                 sel.drawn[usize::from(*group)] = true;
@@ -616,6 +629,117 @@ mod tests {
         assert!(!set_admitted(&vis, &[0, 2]));
         assert!(set_admitted(&vis, &[7]), "a missing bit fails open");
         assert!(set_admitted(&vis, &[]), "an unnamed prop is never culled");
+    }
+
+    /// The mine mouth: a building whose box clears the horizon draws every group and prop set the
+    /// flood reaches, the deep ones below the line too; one hidden whole draws none.
+    #[test]
+    fn a_building_takes_the_horizon_as_one() {
+        use super::super::{testkit, GxPropBatch, GxWmoBatch};
+        use benilla_formats::ModelBlend;
+        let mut app = App::new();
+        let mut instance = || {
+            app.world_mut()
+                .spawn(crate::wmo_portal::WmoPortalInstance {
+                    handle: Handle::default(),
+                    world_from_local: bevy::math::Affine3A::IDENTITY,
+                    name_set: 0,
+                    visible: vec![true, true, false],
+                    interior_fog: vec![false; 3],
+                    flooded: vec![None; 3],
+                })
+                .id()
+        };
+        let (clear, hidden) = (instance(), instance());
+        let (mouth, deep) = (Vec3::new(0.0, 0.0, -110.0), Vec3::new(0.0, -50.0, -390.0));
+        let g = testkit::tri([0.0; 3]);
+        let mut gx = StaticGx::default();
+        for b in [clear, hidden] {
+            for (group, at) in [(0, mouth), (1, deep), (2, mouth)] {
+                let mut wmo = testkit::batch(&g, at, None, ModelBlend::Opaque);
+                wmo.wmo = Some(GxWmoBatch {
+                    instance: b,
+                    group,
+                    interior: true,
+                    class: None,
+                    sidn: None,
+                    window: false,
+                    batch_order: 1,
+                });
+                assert!(gx.divert(wmo));
+                let mut prop = testkit::batch(&g, at, None, ModelBlend::Opaque);
+                prop.prop = Some(GxPropBatch {
+                    instance: b,
+                    groups: std::sync::Arc::from([group].as_slice()),
+                    slot: None,
+                    sphere: (at, 2.0),
+                });
+                assert!(gx.divert(prop));
+            }
+        }
+        gx.flush_now();
+        // A ridge from band 5 (150 yd) on, past the clear building's nearest point.
+        let horizon = crate::horizon::Horizon::ridge(Vec3::ZERO, Vec3::NEG_Z, 0.1, 5)
+            .with_building(
+                clear,
+                Vec3::new(-20.0, -60.0, -400.0),
+                Vec3::new(20.0, 30.0, -100.0),
+            )
+            .with_building(
+                hidden,
+                Vec3::new(-20.0, -60.0, -400.0),
+                Vec3::new(20.0, 0.0, -300.0),
+            );
+        assert!(
+            horizon.hides_sphere(deep, 2.0),
+            "the deep prop is below the line in its own band"
+        );
+        app.insert_resource(gx)
+            .insert_resource(horizon)
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<crate::dev_state::DebugState>()
+            .insert_resource(crate::view::ViewDistance {
+                farclip: 777.0,
+                nearclip: 0.1,
+            })
+            .init_resource::<crate::wmo_portal::ExteriorWindows>()
+            .init_resource::<crate::wmo_portal::CameraInteriorClaim>()
+            .add_systems(
+                Update,
+                (super::super::bake::flush_static_gx, cull_cells).chain(),
+            );
+        let proj = Projection::Perspective(PerspectiveProjection {
+            fov: std::f32::consts::FRAC_PI_2,
+            aspect_ratio: 1.0,
+            near: 0.1,
+            far: 1000.0,
+            ..default()
+        });
+        let frustum =
+            bevy::camera::primitives::Frustum::from_clip_from_world(&proj.get_clip_from_view());
+        app.world_mut().spawn((
+            crate::view::WorldCamera,
+            GlobalTransform::IDENTITY,
+            proj,
+            frustum,
+        ));
+        app.update();
+        let world = &app.world().resource::<StaticGx>().world;
+        let wmos: Vec<_> = world
+            .visible_wmos
+            .iter()
+            .map(|(e, sel)| (*e, sel.drawn.clone()))
+            .collect();
+        assert_eq!(wmos, [(clear, vec![true, true, false])]);
+        let props: Vec<_> = world
+            .visible
+            .iter()
+            .map(|v| match v {
+                GxDoodadVis::Prop(e, sel) => (*e, sel.drawn.clone()),
+                GxDoodadVis::Cell(c) => panic!("no cell was collected: {c:?}"),
+            })
+            .collect();
+        assert_eq!(props, [(clear, vec![true, true, false])]);
     }
 
     #[test]

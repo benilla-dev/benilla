@@ -11,8 +11,8 @@
 //! are outside the PVS: a body pokes out of its room only through a portal. The PVS is built in
 //! `Update`, before this gate, so a reveal wakes the same frame; every lookup seam fails open.
 //!
-//! The horizon leg parks a body the terrain horizon hides (`0x686000`, the same sphere the body
-//! election tests, [`benilla_world::exterior_cull`]): a unit behind a ridge goes to pass 2
+//! The horizon leg parks a body the terrain horizon hides ([`Horizon::hides_body`], the test the
+//! body election takes, [`benilla_world::exterior_cull`]): a unit behind a ridge goes to pass 2
 //! (`0x683340` → `0x680390`), neither animated (`0x714260`) nor event-ticked (`0x718960`). The
 //! horizon is built after transform propagation, which pose evaluation precedes, so the gate reads
 //! the previous frame's, as it reads a one-frame-old frustum.
@@ -30,7 +30,7 @@ use crate::target::SelectionRadius;
 use benilla_world::view::WorldCamera;
 use benilla_world::wmo_portal::{room_pvs_visible, UnitWmoRoom, WmoPortalInstance};
 
-use benilla_world::horizon::{world_box, Horizon};
+use benilla_world::horizon::Horizon;
 use benilla_world::rig_anim::{AnimParked, RigPose};
 use benilla_world::world_unit::WorldUnit;
 
@@ -120,13 +120,11 @@ pub(super) fn gate_rig_animation(
                     }
                     ok || no_room
                 };
-                // The horizon leg: the election's own sphere, so the draw and the pose agree.
+                // The horizon leg: the election's own test, so the draw and the pose agree.
                 let above = !(sphere_in && room_in)
                     || match (horizon, unit.and_then(|u| u.bound.as_ref())) {
                         (Some(h), Some(bound)) => {
-                            let (min, max) = world_box(tf, bound);
-                            let hidden =
-                                h.hides_sphere((min + max) * 0.5, (max - min).length() * 0.5);
+                            let hidden = h.hides_body(tf, bound, room);
                             horizon_out += u32::from(hidden);
                             !hidden
                         }
@@ -619,6 +617,44 @@ mod tests {
         assert!(
             !app.world().entity(above).contains::<AnimParked>(),
             "above the ridge's line ⇒ live"
+        );
+    }
+
+    /// In a building the pose follows the draw: hidden with its building the rig parks, and in one
+    /// no band files, the camera's own, it never does, however low it stands.
+    #[test]
+    fn a_rig_in_a_room_parks_with_its_building_and_never_in_the_cameras_own() {
+        let mut app = app();
+        spawn_camera(&mut app);
+        let [hidden, own] = [(); 2].map(|()| app.world_mut().spawn_empty().id());
+        app.insert_resource(
+            Horizon::level_wall(Vec3::ZERO, Vec3::NEG_Z, 0.1).with_building(
+                hidden,
+                Vec3::new(-20.0, -10.0, -120.0),
+                Vec3::new(20.0, 2.0, -80.0),
+            ),
+        );
+        let rigs = [hidden, own].map(|instance| {
+            let (rig, _) = spawn_rig(&mut app, Vec3::new(0.0, 0.0, -100.0));
+            app.world_mut().entity_mut(rig).insert((
+                WorldUnit {
+                    wades: true,
+                    scale: 1.0,
+                    height: 2.0,
+                    bound: Some(bevy::camera::primitives::Aabb::from_min_max(
+                        Vec3::splat(-0.5),
+                        Vec3::splat(0.5),
+                    )),
+                },
+                UnitWmoRoom::claimed(WmoRoom { instance, group: 0 }),
+            ));
+            rig
+        });
+        advance(&mut app, PARK_AFTER_SECS + 0.2, 4);
+        assert_eq!(
+            rigs.map(|e| app.world().entity(e).contains::<AnimParked>()),
+            [true, false],
+            "with the hidden building, and in the camera's own"
         );
     }
 

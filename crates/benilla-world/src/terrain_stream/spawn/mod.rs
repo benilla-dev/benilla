@@ -240,10 +240,11 @@ pub(super) fn spawn_loaded_placements(
                     // because a placement has no root entity to carry the bound. The anim-host root
                     // is skipped: with no geometry it has no `Aabb`, and would only pad the counts.
                     let anim_root = host.as_ref().map(|h| h.root);
+                    let sphere = doodad_key(p.transform, center, radius);
                     for e in ents.iter().filter(|e| Some(**e) != anim_root) {
                         commands
                             .entity(*e)
-                            .insert(crate::exterior_cull::ExteriorScene);
+                            .insert((crate::exterior_cull::ExteriorScene, sphere));
                     }
                     // The collision hull, welded into the owner tile's batch: the body's alone, as
                     // the mouse pick tests the drawn batches (`interact::DoodadOccluders`).
@@ -414,11 +415,22 @@ pub(super) fn spawn_loaded_placements(
                     // A world WMO is exterior scene too (`0x6856c0`, fed by the same walk
                     // `0x682fa0`): from inside one building, another draws only through a portal
                     // window. The tag is unconditional; the camera's own building is exempted per
-                    // frame from `CameraInteriorClaim`.
+                    // frame from `CameraInteriorClaim`. The horizon tests the placement's box alone.
+                    let building = instance.or(ents.first().copied());
+                    if let (Some(building), Some(b)) = (building, p.map_box) {
+                        commands
+                            .entity(building)
+                            .insert(crate::horizon::PlacementBox::from_wow(b));
+                    }
                     for e in &ents {
                         commands
                             .entity(*e)
                             .insert(crate::exterior_cull::ExteriorScene);
+                        if let Some(building) = building {
+                            commands
+                                .entity(*e)
+                                .insert(crate::horizon::HorizonKey::Building(building));
+                        }
                     }
                     // Tie each group's submeshes (`by_batch` is index-parallel with them) to the
                     // instance. A portal-less building keeps every group visible but still gets an
@@ -476,6 +488,11 @@ pub(super) fn spawn_loaded_placements(
                             commands
                                 .entity(e)
                                 .insert(crate::exterior_cull::ExteriorScene);
+                            if let Some(building) = building {
+                                commands
+                                    .entity(e)
+                                    .insert(crate::horizon::HorizonKey::Building(building));
+                            }
                         }
                         if let Some(instance) = p.portal_instance {
                             let groups: Arc<[u16]> = Arc::from([gi as u16].as_slice());
@@ -704,6 +721,7 @@ pub(super) fn spawn_loaded_placements(
             // group's MODR list), so a prop is drawn from any of them. The anim-host root is
             // skipped, as at the ADT site.
             let anim_root = host.as_ref().map(|h| h.root);
+            let sphere = doodad_key(d.transform, center, radius);
             if let (Some(instance), false) = (portal_instance, d.groups.is_empty()) {
                 for &entity in ents.iter().filter(|e| Some(**e) != anim_root) {
                     commands.entity(entity).insert((
@@ -714,6 +732,7 @@ pub(super) fn spawn_loaded_placements(
                         // Exterior scene with its building, exempt in the camera's own; a prop no
                         // group names has no instance key, so it stays untagged.
                         crate::exterior_cull::ExteriorScene,
+                        sphere,
                     ));
                 }
             }
@@ -911,6 +930,14 @@ pub fn m2_anim_bound(bounds: &Option<M2Bounds>) -> Option<Aabb> {
     let (lo, hi) = (a.min(c), a.max(c));
     // A degenerate (all-zero) authored box counts as none.
     (hi.cmpgt(lo).any()).then(|| Aabb::from_min_max(lo, hi))
+}
+
+/// A placed doodad's sphere as the horizon tests it, off its [`m2_fade`] sphere.
+fn doodad_key(placed: Transform, center: Vec3, radius: f32) -> crate::horizon::HorizonKey {
+    crate::horizon::HorizonKey::Doodad {
+        center: placed.transform_point(center),
+        radius,
+    }
 }
 
 /// An M2's fade sphere: authored sphere radius × scale, centred on the authored box (model-local).

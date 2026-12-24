@@ -117,7 +117,6 @@ const PUBLISHED: &[(&str, &str)] = &[
     ("frame_pace::FrameStep", "record"),
     ("horizon::Horizon", "wall"),
     ("horizon::HorizonSet", "wall"),
-    ("horizon::world_box", "wall"),
     ("instance_tint::InstanceTintMirrors", "record"),
     ("instance_tint::InstanceTints", "record"),
     ("interact::DoodadOccluders", "wall"),

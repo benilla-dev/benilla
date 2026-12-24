@@ -13,6 +13,12 @@
 //! 33.333332 (`0x6811a9`), so terrain short of the doorway never occludes. Here each window keeps
 //! its own walk, and an object is hidden only when every window that admits it hides it.
 //!
+//! A building takes one verdict, its placement's box in the placement's band (`0x6856c0`,
+//! `0x68584e`). One that passes is flooded there and then, with no test on its groups, and the
+//! flood tests each group's doodads and bodies (`0x685fc1`, `0x685fcb`) against the buffer as that
+//! band found it, not as their own later band would. The camera's own building is never filed in a
+//! band (`0x6817c6`) and is flooded on a buffer just reset (`0x681120`), so nothing in it is hidden.
+//!
 //! A chunk's occluder rows (`CMapChunk::AddHorizonRows`, `0x6c15d0`) are its outer row and column
 //! away from the eye: row 8 when the camera target's x is below the eye's (`[0xc7d118] <
 //! [0xc7cf20]`), column 8 when its y is (`[0xc7d11c] < [0xc7cf24]`); and the chunk files into its
@@ -33,7 +39,9 @@ use bevy::prelude::*;
 use crate::exterior_cull::ExteriorCullSet;
 use crate::terrain_stream::{TerrainCell, TerrainStreamer};
 use crate::view::{ViewDistance, WorldCamera};
-use crate::wmo_portal::{ExteriorWindowReach, ExteriorWindows, Rect};
+use crate::wmo_portal::{
+    CameraInteriorClaim, ExteriorWindowReach, ExteriorWindows, Rect, UnitWmoRoom,
+};
 use crate::world_flags::WorldFlags;
 
 /// The buffer's columns, 0x140.
@@ -63,6 +71,8 @@ const OCCLUDER_FAR_MARGIN: f32 = 33.333_332;
 const BAND_SCALE: f32 = 0.03;
 /// Test flag bit 3: a point nearer than z = 50 does not make the box visible (the far tiles).
 const FLAG_NEAR_OK: u32 = 8;
+/// `0x685847`'s flags, which change nothing in the test.
+const FLAG_MAP_OBJECT: u32 = 1;
 /// A holes word with every block cut: the chunk is dropped (`0x683c28`).
 const ALL_HOLES: u16 = 0xffff;
 
@@ -310,14 +320,58 @@ impl WindowWalk {
     }
 }
 
-/// The frame's horizon: one walk outdoors, one per portal window inside, and the terrain cells
-/// they hid.
+/// A map object placement's world box, MODF's extents (the def's `+0x44`, `0x695854`), on the entity
+/// its parts name: its portal instance, or its first part where it has none.
+#[derive(Component, Clone, Copy, PartialEq, Debug)]
+pub(crate) struct PlacementBox {
+    pub min: Vec3,
+    pub max: Vec3,
+}
+
+impl PlacementBox {
+    /// From MODF's world box, WoW axes.
+    pub(crate) fn from_wow([a, b]: [[f32; 3]; 2]) -> Self {
+        let (a, b) = (wow_to_bevy(a), wow_to_bevy(b));
+        Self {
+            min: a.min(b),
+            max: a.max(b),
+        }
+    }
+}
+
+/// What the reference tests a placed part by, which the part's own box is not. A part without one,
+/// a merged blob of many doodads, is hidden only with its building.
+#[derive(Component, Clone, Copy, PartialEq, Debug)]
+pub(crate) enum HorizonKey {
+    /// The whole doodad's world sphere, its def's `+0x5c` and `+0x68`; an M2 without bounds has an
+    /// infinite one, which nothing hides.
+    Doodad { center: Vec3, radius: f32 },
+    /// The [`PlacementBox`] entity of a map object part.
+    Building(Entity),
+}
+
+/// A building in one walk (`0x6856c0`).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Flood {
+    /// Outside the walk's window (`0x68583a`), or past the last band.
+    Unreached,
+    /// Below the horizon (`0x68584e`): never flooded, so nothing in it is submitted.
+    Hidden,
+    /// Flooded in this band.
+    InBand(usize),
+}
+
+/// The frame's horizon: one walk outdoors, one per portal window inside, and the terrain cells and
+/// buildings they hid.
 #[derive(Resource, Default, PartialEq)]
 pub struct Horizon {
     /// Empty while the gates are shut.
     walks: Vec<WindowWalk>,
     enforce: bool,
     hidden_cells: HashSet<TerrainCell>,
+    /// Each building in each of [`Self::walks`], by its [`PlacementBox`] entity. The camera's own
+    /// has no entry, and a building without one hides nothing.
+    buildings: HashMap<Entity, Vec<Flood>>,
     stats: WalkStats,
 }
 
@@ -346,7 +400,7 @@ impl Horizon {
     }
 
     /// A world bounding sphere, filed by its nearest point (`0x6816f0`, `0x681a40`).
-    pub fn hides_sphere(&self, center: Vec3, radius: f32) -> bool {
+    pub(crate) fn hides_sphere(&self, center: Vec3, radius: f32) -> bool {
         let r = Vec3::splat(radius.abs());
         self.every_walk_hides(center - r, center + r, |w| {
             band_of(w.view.band_depth(center) - radius)
@@ -354,14 +408,84 @@ impl Horizon {
         })
     }
 
+    /// File a building's box in every walk.
+    fn file_building(&mut self, building: Entity, b: PlacementBox) {
+        let (center, radius) = ((b.min + b.max) * 0.5, (b.max - b.min).length() * 0.5);
+        let floods = self
+            .walks
+            .iter()
+            .map(|w| match band_of(w.view.band_depth(center) - radius) {
+                Some(band) if w.admits(b.min, b.max) => {
+                    if box_hidden(&w.view, &w.snapshots[band], b.min, b.max, FLAG_MAP_OBJECT) {
+                        Flood::Hidden
+                    } else {
+                        Flood::InBand(band)
+                    }
+                }
+                _ => Flood::Unreached,
+            })
+            .collect();
+        self.buildings.insert(building, floods);
+    }
+
+    /// A building hidden whole: every walk that reaches its box hides it.
+    pub(crate) fn hides_building(&self, building: Entity) -> bool {
+        self.buildings.get(&building).is_some_and(|floods| {
+            floods.contains(&Flood::Hidden) && !floods.iter().any(|f| matches!(f, Flood::InBand(_)))
+        })
+    }
+
+    /// A doodad's or body's sphere in a building's group (`0x6839cc`, `0x683592`): hidden with the
+    /// building, else tested in the building's band.
+    pub(crate) fn hides_sphere_in(&self, building: Entity, center: Vec3, radius: f32) -> bool {
+        let Some(floods) = self.buildings.get(&building) else {
+            return false;
+        };
+        let r = Vec3::splat(radius.abs());
+        let mut reached = false;
+        for (w, flood) in self.walks.iter().zip(floods) {
+            match *flood {
+                Flood::Unreached => {}
+                Flood::Hidden => reached = true,
+                Flood::InBand(band) => {
+                    if !w.admits(center - r, center + r) {
+                        continue;
+                    }
+                    if !sphere_hidden(&w.view, &w.snapshots[band], center, radius) {
+                        return false;
+                    }
+                    reached = true;
+                }
+            }
+        }
+        reached
+    }
+
+    /// A net body, by the sphere round its box: with its room's building (`0x683592`), else as an
+    /// outdoor object (`0x6833d0`). The draw election and the animation gate both ask this, so a
+    /// body's draw and its pose agree.
+    pub fn hides_body(
+        &self,
+        gt: &GlobalTransform,
+        bound: &Aabb,
+        room: Option<&UnitWmoRoom>,
+    ) -> bool {
+        let (min, max) = world_box(gt, bound);
+        let (center, radius) = ((min + max) * 0.5, (max - min).length() * 0.5);
+        match room.and_then(UnitWmoRoom::room) {
+            Some(room) => self.hides_sphere_in(room.instance, center, radius),
+            None => self.hides_sphere(center, radius),
+        }
+    }
+
     /// A world box, filed by its bounding sphere's nearest point. A liquid slot files by its
     /// centre (`0x681970`), a later band; the nearer band never hides more than the reference.
-    pub(crate) fn hides_box(&self, min: Vec3, max: Vec3, flags: u32) -> bool {
+    pub(crate) fn hides_box(&self, min: Vec3, max: Vec3) -> bool {
         let center = (min + max) * 0.5;
         let radius = (max - min).length() * 0.5;
         self.every_walk_hides(min, max, |w| {
             band_of(w.view.band_depth(center) - radius)
-                .is_some_and(|band| box_hidden(&w.view, &w.snapshots[band], min, max, flags))
+                .is_some_and(|band| box_hidden(&w.view, &w.snapshots[band], min, max, 0))
         })
     }
 
@@ -393,14 +517,27 @@ impl Horizon {
                 snapshots: vec![[slope; HORIZON_COLS]; BANDS + 1],
             }],
             enforce: true,
-            hidden_cells: HashSet::default(),
-            stats: WalkStats::default(),
+            ..Self::default()
         }
+    }
+
+    /// This horizon with a building's world box filed in it, for the same tests.
+    pub fn with_building(mut self, building: Entity, min: Vec3, max: Vec3) -> Self {
+        self.file_building(building, PlacementBox { min, max });
+        self
+    }
+
+    /// [`Self::level_wall`] standing only from band `from` on, as a ridge that far off leaves it.
+    #[cfg(test)]
+    pub(crate) fn ridge(eye: Vec3, heading: Vec3, slope: f32, from: usize) -> Self {
+        let mut h = Self::level_wall(eye, heading, slope);
+        h.walks[0].snapshots[..from].fill([RESET; HORIZON_COLS]);
+        h
     }
 }
 
 /// An entity's world-space box from its transform and local `Aabb`.
-pub fn world_box(gt: &GlobalTransform, aabb: &Aabb) -> (Vec3, Vec3) {
+pub(crate) fn world_box(gt: &GlobalTransform, aabb: &Aabb) -> (Vec3, Vec3) {
     let affine = gt.affine();
     let center = affine.transform_point3a(aabb.center);
     let m = affine.matrix3;
@@ -568,7 +705,9 @@ struct WalkInputs {
     reach: Vec<f32>,
     farclip: f32,
     eye: Option<(Mat4, Option<[f32; 4]>)>,
-    /// Resident tiles, and whether each one's asset is loaded.
+    /// The filed buildings: every resident placement but the camera's own (`0x6817c6`).
+    buildings: Vec<(Entity, PlacementBox)>,
+    /// Furnished tiles, and whether each one's asset is loaded.
     resident: Vec<((i32, i32), AssetId<AdtTile>, bool)>,
 }
 
@@ -583,10 +722,13 @@ fn build_horizon(
     cam: Query<(&GlobalTransform, &Projection), With<WorldCamera>>,
     streamer: Option<Res<TerrainStreamer>>,
     tiles: Option<Res<Assets<AdtTile>>>,
+    claim: Option<Res<CameraInteriorClaim>>,
+    placements: Query<(Entity, &PlacementBox)>,
     mut boxes: Local<ChunkBoxCache>,
     mut last: Local<Option<WalkInputs>>,
     mut horizon: ResMut<Horizon>,
 ) {
+    let own = claim.and_then(|c| c.0).map(|c| c.room.instance);
     let inputs = WalkInputs {
         mode: *mode,
         cull: flags
@@ -604,6 +746,11 @@ fn build_horizon(
             };
             (t.to_matrix(), lens)
         }),
+        buildings: placements
+            .iter()
+            .filter(|(e, _)| Some(*e) != own)
+            .map(|(e, b)| (e, *b))
+            .collect(),
         resident: streamer.as_deref().map_or_else(Vec::new, |s| {
             s.spawned_tiles()
                 .map(|(key, h)| (key, h.id(), tiles.as_deref().is_some_and(|t| t.contains(h))))
@@ -723,6 +870,9 @@ fn build_horizon(
         // A cell another window's walk drew is drawn.
         out.hidden_cells.retain(|k| !shown.contains(k));
         out.stats.cells_hidden = out.hidden_cells.len();
+        for &(building, b) in &inputs.buildings {
+            out.file_building(building, b);
+        }
         Some(out)
     })()
     .unwrap_or_default();

@@ -201,6 +201,8 @@ type UnownedScene = (
     Has<crate::liquid::LiquidSurface>,
     Option<&'static crate::terrain_stream::TerrainCell>,
     Has<crate::wdl::WdlTile>,
+    // The pool of a building without a portal instance, which goes with the building.
+    Option<&'static crate::horizon::HorizonKey>,
 );
 
 /// The objects [`apply_exterior_cull`] may write: exterior scene no one else owns. A `ModelPart`
@@ -309,7 +311,7 @@ fn apply_exterior_cull(
     let (mut tested, mut hidden, mut unbounded) = (0usize, 0usize, 0usize);
     let (mut liquid, mut liquid_hidden) = (0usize, 0usize);
     let (mut h_cells, mut h_liquid, mut h_far) = (0usize, 0usize, 0usize);
-    for (gt, aabb, mut vis, is_liquid, cell, is_far) in &mut scene {
+    for (gt, aabb, mut vis, is_liquid, cell, is_far, key) in &mut scene {
         tested += 1;
         unbounded += usize::from(aabb.is_none());
         let mut admitted = gate.admits(gt, aabb);
@@ -320,12 +322,16 @@ fn apply_exterior_cull(
                 let behind = horizon.hides_cell(cell);
                 h_cells += usize::from(behind);
                 behind
+            } else if let Some(&crate::horizon::HorizonKey::Building(b)) = key {
+                let behind = horizon.hides_building(b);
+                h_liquid += usize::from(behind);
+                behind
             } else if let Some(aabb) = aabb.filter(|_| is_liquid || is_far) {
                 let (min, max) = crate::horizon::world_box(gt, aabb);
                 let behind = if is_far {
                     horizon.hides_far_box(min, max)
                 } else {
-                    horizon.hides_box(min, max, 0)
+                    horizon.hides_box(min, max)
                 };
                 h_far += usize::from(behind && is_far);
                 h_liquid += usize::from(behind && is_liquid);
@@ -375,10 +381,10 @@ fn apply_exterior_cull(
                 ExteriorGate::Windows(_) => gate.admits(gt, Some(bound)),
             }
         };
-        // Both producers test the body's sphere against the horizon (`0x686000`).
+        // Both producers test the body's sphere against the horizon (`0x686000`), an in-room body's
+        // in its building's band.
         let admitted = if admitted && !no_election && horizon.active() {
-            let (min, max) = crate::horizon::world_box(gt, bound);
-            let behind = horizon.hides_sphere((min + max) * 0.5, (max - min).length() * 0.5);
+            let behind = horizon.hides_body(gt, bound, room);
             h_bodies += usize::from(behind);
             !(behind && horizon.enforced())
         } else {
@@ -849,6 +855,75 @@ mod tests {
             verdicts(&mut app, bodies),
             [Visibility::Inherited; 3],
             "no horizon this frame, nothing hidden"
+        );
+    }
+
+    /// A body in a building goes with it (`0x68584e`, then `0x683592` in the building's band): drawn
+    /// where the building clears the horizon, hidden where it is hidden, and never hidden in the
+    /// camera's own, which no band files.
+    #[test]
+    fn a_body_in_a_room_takes_its_buildings_horizon() {
+        let mut app = App::new();
+        let [clear, hidden, own] = [(); 3].map(|()| app.world_mut().spawn_empty().id());
+        app.init_resource::<ExteriorCullVerdict>()
+            .insert_resource(Assets::<benilla_assets::WmoModel>::default())
+            .insert_resource(ExteriorWindows::Unrestricted)
+            .insert_resource(
+                crate::horizon::Horizon::ridge(Vec3::ZERO, Vec3::NEG_Z, 0.1, 5)
+                    .with_building(
+                        clear,
+                        Vec3::new(-20.0, -60.0, -400.0),
+                        Vec3::new(20.0, 30.0, -100.0),
+                    )
+                    .with_building(
+                        hidden,
+                        Vec3::new(-20.0, -60.0, -400.0),
+                        Vec3::new(20.0, 0.0, -300.0),
+                    ),
+            )
+            .add_systems(Update, apply_exterior_cull);
+        app.world_mut().spawn((
+            WorldCamera,
+            GlobalTransform::IDENTITY,
+            Projection::Perspective(PerspectiveProjection {
+                fov: std::f32::consts::FRAC_PI_2,
+                aspect_ratio: 1.0,
+                near: 0.1,
+                far: 1000.0,
+                ..default()
+            }),
+        ));
+        let bodies = [Some(clear), Some(hidden), Some(own), None].map(|building| {
+            let room = building.map_or_else(crate::wmo_portal::UnitWmoRoom::default, |instance| {
+                crate::wmo_portal::UnitWmoRoom::claimed(crate::wmo_portal::WmoRoom {
+                    instance,
+                    group: 0,
+                })
+            });
+            app.world_mut()
+                .spawn((
+                    GlobalTransform::from_translation(Vec3::new(0.0, -50.0, -390.0)),
+                    crate::world_unit::WorldUnit {
+                        wades: true,
+                        scale: 1.0,
+                        height: 2.0,
+                        bound: Some(creature_box()),
+                    },
+                    room,
+                    Visibility::Inherited,
+                ))
+                .id()
+        });
+        app.update();
+        assert_eq!(
+            bodies.map(|e| *app.world().entity(e).get::<Visibility>().unwrap()),
+            [
+                Visibility::Inherited,
+                Visibility::Hidden,
+                Visibility::Inherited,
+                Visibility::Hidden,
+            ],
+            "clear, hidden, the camera's own, outdoors"
         );
     }
 
