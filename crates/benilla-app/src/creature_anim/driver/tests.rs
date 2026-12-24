@@ -5036,7 +5036,7 @@ fn on_bone_0(app: &App, unit: Entity) -> Option<u16> {
 const STAND_BYTES: u16 = 138;
 
 /// A unit created with update type 3 plays Birth on its first pick (`0x5fba5d`, `0x5fd095`), and
-/// nothing locomotion asks for cuts it (`0x5fd05c`); its end re-picks. One only streamed into view
+/// no pick of locomotion's cuts it (`0x5fd05c`); its end re-picks. One only streamed into view
 /// stands.
 #[test]
 fn a_spawned_unit_plays_its_birth_through() {
@@ -5055,19 +5055,6 @@ fn a_spawned_unit_plays_its_birth_through() {
     advance(&mut app, 500);
     app.update();
     assert_eq!(on_bone_0(&app, born), Some(127), "running, mid-clip");
-    app.world_mut().entity_mut(born).insert(MovementState {
-        flags: move_flags::FORWARD | move_flags::FALLING,
-        speed: 7.0,
-        vertical_speed: 7.96,
-        ..Default::default()
-    });
-    app.update();
-    assert_eq!(on_bone_0(&app, born), Some(127), "jumping, mid-clip");
-    app.world_mut().entity_mut(born).insert(MovementState {
-        flags: move_flags::FORWARD,
-        speed: 7.0,
-        ..Default::default()
-    });
     advance(&mut app, 600);
     app.update();
     app.update();
@@ -5079,6 +5066,130 @@ fn a_spawned_unit_plays_its_birth_through() {
         .insert(AnimDriver::default());
     app.update();
     assert_eq!(on_bone_0(&app, born), Some(5), "no second Birth");
+}
+
+/// A unit's arc: rising (a jump), past the far-fall latch, or a step-off fall before it.
+fn arc(flags: u32, vertical_speed: f32) -> MovementState {
+    MovementState {
+        flags: move_flags::FALLING | flags,
+        vertical_speed,
+        ..Default::default()
+    }
+}
+
+/// A jump, a fall at its latch and a landing play past the pick chain (`0x60e4dd`, `0x602c5a`,
+/// `0x602c60`), so each cuts a running Birth, which does not come back. The arc a Birth began in is
+/// no such play, and past the clip its freeze keeps the last frame (`0x5fd8ee`).
+#[test]
+fn a_jump_a_latched_fall_and_a_landing_cut_a_birth() {
+    let mut app = app();
+    let ids = [37, 38, 39, 40, 127];
+    let born = |app: &mut App, mv: MovementState| {
+        let unit = burrower(app, &ids, LastStandState::SPAWNED, alive(&[]));
+        app.world_mut().entity_mut(unit).insert(mv);
+        app.update();
+        assert_eq!(on_bone_0(app, unit), Some(127));
+        unit
+    };
+    let step = |app: &mut App, unit: Entity, mv: MovementState| {
+        app.world_mut().entity_mut(unit).insert(mv);
+        advance(app, 100);
+        app.update();
+        on_bone_0(app, unit)
+    };
+    let still = MovementState::default();
+
+    let jumper = born(&mut app, still);
+    assert_eq!(step(&mut app, jumper, arc(0, 7.96)), Some(37));
+    advance(&mut app, 1100);
+    app.update();
+    app.update();
+    assert_eq!(on_bone_0(&app, jumper), Some(38), "the arc goes on");
+    assert_eq!(step(&mut app, jumper, still), Some(39));
+    advance(&mut app, 1100);
+    app.update();
+    app.update();
+    assert_eq!(on_bone_0(&app, jumper), Some(0), "no second Birth");
+
+    let faller = born(&mut app, still);
+    assert_eq!(step(&mut app, faller, arc(0, -1.0)), Some(127), "step-off");
+    let far = arc(move_flags::FALLING_FAR, -9.0);
+    assert_eq!(step(&mut app, faller, far), Some(40), "the latch");
+
+    let falling = born(&mut app, far);
+    assert_eq!(step(&mut app, falling, far), Some(127), "begun mid-fall");
+    assert_eq!(step(&mut app, falling, still), Some(39), "the landing");
+
+    let falling = born(&mut app, far);
+    advance(&mut app, 1100);
+    app.update();
+    app.update();
+    assert_eq!(on_bone_0(&app, falling), Some(127), "ended, still falling");
+}
+
+/// Stand state 9 and an arc hold the base in the order they came: the chain has 9 ahead of the
+/// airborne hold (`0x5fd050`, `0x5fd8e8`), the arc's own plays ask no resolver, and going under
+/// plays over a fall (`0x612832`). A landing's end picks the hold again.
+#[test]
+fn an_underground_units_arc_plays_over_its_hold() {
+    let mut app = app();
+    let ids = [39, 40, 127, 201, 202];
+    let under = || crate::net::ObjectStore(alive(&[(STAND_BYTES, 9)]));
+    let far = || MovementState {
+        stand_state: 9,
+        ..arc(move_flags::FALLING_FAR, -9.0)
+    };
+    let still = || MovementState {
+        stand_state: 9,
+        ..Default::default()
+    };
+    let unit = burrower(&mut app, &ids, LastStandState::SPAWNED, under().0);
+    app.world_mut().entity_mut(unit).insert(far());
+    app.update();
+    assert_eq!(on_bone_0(&app, unit), Some(202), "created falling");
+    let step = |app: &mut App, mv: MovementState| {
+        app.world_mut().entity_mut(unit).insert(mv);
+        app.update();
+        on_bone_0(app, unit)
+    };
+    assert_eq!(step(&mut app, still()), Some(39), "the landing");
+    advance(&mut app, 1100);
+    app.update();
+    app.update();
+    assert_eq!(on_bone_0(&app, unit), Some(202));
+    assert_eq!(step(&mut app, far()), Some(40), "the latch");
+
+    let unit = burrower(&mut app, &ids, LastStandState::default(), alive(&[]));
+    app.world_mut()
+        .entity_mut(unit)
+        .insert(arc(move_flags::FALLING_FAR, -9.0));
+    app.update();
+    assert_eq!(on_bone_0(&app, unit), Some(40));
+    app.world_mut().entity_mut(unit).insert((under(), far()));
+    app.update();
+    assert_eq!(on_bone_0(&app, unit), Some(201), "goes under mid-fall");
+}
+
+/// Stand state 7 is a death: its watch takes the death path before it reads the last state
+/// (`0x612839`), and the pick reads it as dead (`0x605faa`) ahead of the resolver of 9
+/// (`0x5fd8c7`). So 9 to 7 is no Birth, nor is standing up after it.
+#[test]
+fn stand_state_9_to_7_plays_no_birth() {
+    let mut app = app();
+    let ids = [1, 127, 201, 202];
+    let state = |s: u32| alive(&[(STAND_BYTES, s)]);
+    let unit = burrower(&mut app, &ids, LastStandState::SPAWNED, state(9));
+    let spawned = burrower(&mut app, &ids, LastStandState::SPAWNED, state(7));
+    app.update();
+    assert_eq!(on_bone_0(&app, unit), Some(202));
+    assert_eq!(on_bone_0(&app, spawned), Some(1));
+    for (now, plays) in [(7, 1), (0, 0)] {
+        app.world_mut()
+            .entity_mut(unit)
+            .insert(crate::net::ObjectStore(state(now)));
+        app.update();
+        assert_eq!(on_bone_0(&app, unit), Some(plays), "stand state {now}");
+    }
 }
 
 /// The resolver takes a Birth only on a model that has it (`0x5fd0b8`) and out of the saddle

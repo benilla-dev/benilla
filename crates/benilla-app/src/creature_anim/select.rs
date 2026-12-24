@@ -66,7 +66,8 @@ pub(crate) const LAND: u16 = 200;
 
 /// Stand state 9, underground: its resolver `0x5fd050` is second in the chain, ahead of the
 /// airborne hold and locomotion, and plays an id only where the model has it (`0x5fd0b8`). Entering
-/// it plays Submerge and leaving it Birth ([`super::LastStandState`]).
+/// it plays Submerge and leaving it Birth ([`super::LastStandState`]). A jump, a latched fall and a
+/// landing ask no resolver (`0x60e4dd`, `0x602c5a`, `0x602c60`), so they play over all three.
 pub(super) const SUBMERGED: u8 = 9;
 /// Birth (127).
 pub(super) const BIRTH: u16 = 127;
@@ -718,20 +719,23 @@ pub(super) fn ready_anim(main: Option<(u8, u8)>) -> u16 {
     }
 }
 
-/// The unit's Special: airborne, Fall once FALLINGFAR latches, else Jump for an upward launch (a
-/// step-off fall keeps its gait, `0x5fd8e8`); still and sitting, sleeping or kneeling, a Pose, and
-/// underground one whatever it does.
+/// The airborne Special: Fall once FALLINGFAR latches, else Jump for an upward launch; a step-off
+/// fall has none and keeps its gait (`0x5fd8e8`).
+pub(super) fn arc_special(mv: &MovementState, jump_arc: bool) -> Option<Special> {
+    if mv.flags & move_flags::FALLING == 0 {
+        None
+    } else if mv.flags & move_flags::FALLING_FAR != 0 {
+        Some(Special::Fall)
+    } else {
+        jump_arc.then_some(Special::Jump)
+    }
+}
+
+/// The unit's Special: airborne, its [`arc_special`]; still and sitting, sleeping or kneeling, a
+/// Pose. Stand state 9 is the driver's: it and an arc hold the base in the order they came.
 pub(super) fn current_special(mv: &MovementState, jump_arc: bool) -> Option<Special> {
-    if mv.stand_state == SUBMERGED {
-        Some(Special::Pose(SUBMERGED))
-    } else if mv.flags & move_flags::FALLING != 0 {
-        if mv.flags & move_flags::FALLING_FAR != 0 {
-            Some(Special::Fall)
-        } else if jump_arc {
-            Some(Special::Jump)
-        } else {
-            None
-        }
+    if mv.flags & move_flags::FALLING != 0 {
+        arc_special(mv, jump_arc)
     } else if mv.flags & move_flags::ANY_MOVE == 0 && matches!(mv.stand_state, 1 | 3 | 8) {
         Some(Special::Pose(mv.stand_state))
     } else {

@@ -566,7 +566,9 @@ pub(super) fn drive_animations(
         if movement.is_none() {
             mv.stand_state = store.map_or(0, |s| s.0.unit_stand_state());
         }
-        // Every pick stores it, a dead or mounted unit's too (`0x5fda75`), so those lose their Birth.
+        // The state's watch stores it (`0x612877`), and so does a pick once the model is loaded
+        // (`0x5fd9fb`), as it is here, with bit `0x40` up (`0x5fda25`): a dead or mounted unit's
+        // too, so those lose their Birth.
         let last_stand = std::mem::replace(&mut last_stand.0, mv.stand_state);
         // No sit/sleep/kneel pose holds in the saddle (the standState leg's `[+0xdc]==0` gate,
         // `0x5fd550`).
@@ -613,6 +615,28 @@ pub(super) fn drive_animations(
         if falling && (!was_falling || launched) {
             drv.jump_arc = mv.vertical_speed > JUMP_ARC_MIN_UP;
         }
+        // The arc's own plays, made past the chain and so past stand state 9 and a Birth's flag:
+        // JumpStart (`0x60e4dd`), Fall at its latch (`0x602c5a`) and the land pick (`0x602c60`). A
+        // stand state that moves in or out of 9 plays over the arc in turn (`0x612832`,
+        // `0x612856`), and a finished landing re-picks (`0x5fc45a`).
+        let arc = select::arc_special(&mv, drv.jump_arc);
+        let last_arc = drv.last_arc.replace(arc);
+        let arc_play = !mounted
+            && match (last_arc, arc) {
+                (Some(was), Some(sp)) => was != arc || (launched && sp == select::Special::Jump),
+                (Some(Some(_)), None) => select::jump_land_pick(mv.flags).is_some(),
+                _ => false,
+            };
+        let stand_moved = last_stand != mv.stand_state
+            && (last_stand == select::SUBMERGED || mv.stand_state == select::SUBMERGED);
+        drv.arc_over = !mounted
+            && !stand_moved
+            && (arc_play
+                || (drv.arc_over
+                    && (arc.is_some()
+                        || matches!(drv.mode, Mode::Land { id, flags }
+                            if flags == mv.flags
+                                && !oneshot_finished(&player, anims, id, catalog)))));
         // The airborne freeze (`0x5fd8e8`): keep the current clip iff
         // `FALLING && (FALLINGFAR || vz ≠ 0)`; a walk-off's first vz == 0 substep may re-pick. It
         // also gates the deferred-cache consumer: a parked clip never plays mid-air.
@@ -749,19 +773,22 @@ pub(super) fn drive_animations(
         };
         // The `0x5fd8b0` chain calls loot before standState, after the airborne freeze: a looting
         // unit kneels rather than sits, but still jumps.
-        // Underground comes ahead of both, on a model that has the clip it asks for (`0x5fd0b8`):
-        // the hold, or on the way in Submerge, whose end asks for the hold untested (`0x5fc78c`).
+        let special = special.filter(|s| !(looting && matches!(s, select::Special::Pose(_))));
+        // Underground comes ahead of both, but for the arc's own plays, on a model that has the
+        // clip it asks for (`0x5fd0b8`): the hold, or on the way in Submerge, whose end asks for
+        // the hold untested (`0x5fc78c`).
         const UNDERGROUND: select::Special = select::Special::Pose(select::SUBMERGED);
-        let special = special.filter(|&s| {
-            if s == UNDERGROUND {
-                anims.owns(select::SUBMERGE_HOLD)
-                    || (anims.owns(select::SUBMERGE)
-                        && (last_stand != select::SUBMERGED
-                            || drv.mode == Mode::Entering(UNDERGROUND)))
-            } else {
-                !(looting && matches!(s, select::Special::Pose(_)))
-            }
-        });
+        let underground = mv.stand_state == select::SUBMERGED
+            && !drv.arc_over
+            && (anims.owns(select::SUBMERGE_HOLD)
+                || (anims.owns(select::SUBMERGE)
+                    && (last_stand != select::SUBMERGED
+                        || drv.mode == Mode::Entering(UNDERGROUND))));
+        let special = if underground {
+            Some(UNDERGROUND)
+        } else {
+            special
+        };
 
         // The stationary state-kit pin (`0x5fde80`): with no `[+0x9e8] & 0x20000f` bit (turning
         // and falling keep it), every play past `0x5fe2f0`'s lock and fast path plays the head
@@ -1269,14 +1296,22 @@ pub(super) fn drive_animations(
         // ── Stand state 9 (`0x5fd050`), read against the last pick's state. Out of it a unit plays
         // Birth, over whatever holds bone 0 (`0x612852`); its flag then holds the chain
         // (`Mode::Exiting`). In it on the last pick as well, or on a model with no Submerge, a unit
-        // that is not yet in the pose takes the hold at once.
+        // that is not yet in the pose takes the hold at once. An arc's own play ends either.
         let in_pose = match drv.mode {
             Mode::Entering(s) | Mode::Looping(s) | Mode::Swing { under: Some(s), .. } => {
                 s == UNDERGROUND
             }
             _ => false,
         };
-        let stand_edge = if special == Some(UNDERGROUND) {
+        let cut = drv.arc_over
+            && (in_pose || matches!(drv.mode, Mode::Exiting(s, _) if s == UNDERGROUND));
+        let landing = (cut && arc.is_none())
+            .then(|| select::jump_land_pick(mv.flags))
+            .flatten();
+        let stand_edge = if let Some(id) = landing {
+            let flags = mv.flags;
+            Some((id, false, Mode::Land { id, flags }))
+        } else if special == Some(UNDERGROUND) {
             (!in_pose && (last_stand == select::SUBMERGED || !anims.owns(select::SUBMERGE)))
                 .then_some((select::SUBMERGE_HOLD, true, Mode::Looping(UNDERGROUND)))
         } else if last_stand == select::SUBMERGED
@@ -1291,7 +1326,7 @@ pub(super) fn drive_animations(
                 Mode::Exiting(UNDERGROUND, select::BIRTH),
             ))
         } else {
-            if in_pose {
+            if in_pose || cut {
                 drv.mode = Mode::Gait;
                 drv.gait = None;
             }
