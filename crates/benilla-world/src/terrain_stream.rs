@@ -142,12 +142,34 @@ impl TerrainStreamer {
         (spawned, self.tiles.len())
     }
 
-    /// The spawned tiles' keys and assets, for the horizon's chunk walk.
+    /// The furnished tiles' keys and assets, for the horizon's chunk walk: a hill whose cells are
+    /// not all up hides nothing.
     pub(crate) fn spawned_tiles(&self) -> impl Iterator<Item = ((i32, i32), &Handle<AdtTile>)> {
         self.tiles
             .iter()
-            .filter(|(_, t)| t.entity.is_some())
+            .filter(|(_, t)| t.furnished)
             .map(|(k, t)| (*k, &t.handle))
+    }
+
+    /// A resident tile's asset.
+    #[cfg(test)]
+    pub(crate) fn test_handle(&self, key: (i32, i32)) -> Handle<AdtTile> {
+        self.tiles[&key].handle.clone()
+    }
+
+    /// Put a tile in, its root up and its cells all spawned or not, for the horizon's tests.
+    #[cfg(test)]
+    pub(crate) fn put_tile(
+        &mut self,
+        key: (i32, i32),
+        handle: Handle<AdtTile>,
+        root: Entity,
+        furnished: bool,
+    ) {
+        let mut tile = TileState::requested(handle);
+        tile.entity = Some(root);
+        tile.furnished = furnished;
+        self.tiles.insert(key, tile);
     }
 }
 
