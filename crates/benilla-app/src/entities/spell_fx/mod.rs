@@ -67,8 +67,8 @@ pub(crate) struct FxTintAnims(HashMap<bevy::asset::AssetId<WowModelMaterial>, Fx
 
 /// One clone's colour loop and attach time. The colour reaches the shader as the row of the clone's
 /// slot in the mat-anim table, `sample − seed` over the tint the material keeps, so the material is
-/// not written again; without a slot (the table is full) its tint is, each frame, and bevy prepares
-/// the material again (a new uniform buffer and bind group).
+/// not written again; without a slot (the table has none to spare) its tint is, each frame, and
+/// bevy prepares the material again (a new uniform buffer and bind group).
 pub(crate) struct FxTint {
     anim: std::sync::Arc<benilla_formats::RgbAnim>,
     origin: f32,
@@ -150,7 +150,10 @@ fn fx_part_material(
         mat.extension.stage1_uv.w = t1[1];
     }
     // Set before the clone is stored, so the store sees one write.
-    let tint_slot = part.rgb_anim.as_ref().and_then(|_| mats.table.alloc());
+    let tint_slot = part
+        .rgb_anim
+        .as_ref()
+        .and_then(|_| mats.table.alloc_spare());
     if let Some(slot) = tint_slot {
         mat.extension.anim_slots.y = f32::from(slot);
     }

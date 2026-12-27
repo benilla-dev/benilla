@@ -124,7 +124,7 @@ pub(super) fn update_model_particles(
                         if m.base.alpha_mode == AlphaMode::Blend {
                             m.base.depth_bias = benilla_formats::owner_last_rung_bucket(rung);
                         }
-                        if let Some(slot) = table.alloc() {
+                        if let Some(slot) = table.alloc_spare() {
                             m.extension.anim_slots.y = f32::from(slot);
                             slots.insert(material.id(), slot);
                         }
