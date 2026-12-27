@@ -11,11 +11,33 @@
 //! (`transport::write_deck_pose`), and avian's collider hook writes the `GlobalTransform` of a body
 //! it initialises, so a collider attached to a long-standing entity is visited on the next tick.
 
+use avian3d::physics_transform::{transform_to_position, PhysicsTransformSystems};
 use avian3d::prelude::*;
 use avian3d::schedule::LastPhysicsTick;
+use bevy::app::FixedPostUpdate;
 use bevy::ecs::change_detection::{DetectChanges, Tick};
+use bevy::ecs::schedule::ScheduleCleanupPolicy;
 use bevy::ecs::system::SystemChangeTick;
 use bevy::prelude::*;
+
+/// Puts [`moved_transforms_to_position`] in the place of avian's walk, after `PhysicsPlugins`.
+///
+/// The walk is taken out of the schedule, not turned off by
+/// `PhysicsTransformConfig::transform_to_position`: avian's insert hook reads that flag too, and
+/// with it off a new collider is filed at the origin until the next physics step, so a cast before
+/// that step misses the deck or door that has just come in.
+pub(crate) fn replace_avian_walk(app: &mut App) {
+    app.remove_systems_in_set(
+        FixedPostUpdate,
+        transform_to_position,
+        ScheduleCleanupPolicy::RemoveSystemsOnly,
+    )
+    .expect("avian's transform sync is in the fixed schedule");
+    app.add_systems(
+        FixedPostUpdate,
+        moved_transforms_to_position.in_set(PhysicsTransformSystems::TransformToPosition),
+    );
+}
 
 /// Copies each moved `GlobalTransform` to its `Position` and `Rotation`, as avian's
 /// `transform_to_position` does for every body: a `Position` or `Rotation` written since the last
@@ -67,6 +89,7 @@ pub(crate) fn moved_transforms_to_position(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use avian3d::physics_transform::PhysicsTransformConfig;
     use bevy::ecs::system::SystemId;
 
     /// A world with the sync registered, so its change window runs from one call to the next as
@@ -94,6 +117,52 @@ mod tests {
         let now = world.change_tick();
         world.resource_mut::<LastPhysicsTick>().0 = now;
         world.increment_change_tick();
+    }
+
+    /// A collider stands where its transform puts it from its insert on, so a cast before the
+    /// next physics step meets it, and avian's walk is out of the schedule: it would pull back a
+    /// `Position` set apart with no change flag.
+    #[test]
+    fn a_new_collider_stands_in_place_before_any_step() {
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::transform::TransformPlugin,
+            bevy::asset::AssetPlugin::default(),
+            bevy::scene::ScenePlugin,
+            PhysicsPlugins::default(),
+        ))
+        .init_asset::<Mesh>()
+        // As the world sets it: a pre-step propagation would mark the transform moved again.
+        .insert_resource(PhysicsTransformConfig {
+            propagate_before_physics: false,
+            ..Default::default()
+        });
+        replace_avian_walk(&mut app);
+        app.finish();
+        app.cleanup();
+        app.update();
+
+        let at = Vec3::new(10.0, 20.0, 30.0);
+        let e = app
+            .world_mut()
+            .spawn((
+                Transform::from_translation(at),
+                RigidBody::Static,
+                Collider::cuboid(1.0, 1.0, 1.0),
+            ))
+            .id();
+        assert_eq!(app.world().get::<Position>(e).unwrap().0, at);
+
+        app.world_mut().run_schedule(FixedPostUpdate);
+        let apart = Vec3::new(3.0, 0.0, 0.0);
+        app.world_mut()
+            .get_mut::<Position>(e)
+            .unwrap()
+            .bypass_change_detection()
+            .0 = apart;
+        app.world_mut().run_schedule(FixedPostUpdate);
+        assert_eq!(app.world().get::<Position>(e).unwrap().0, apart);
     }
 
     #[test]

@@ -172,15 +172,9 @@ impl Plugin for WorldFoundation {
         if std::env::var_os("WOW_PHYS_PREPROP").is_none() {
             app.insert_resource(avian3d::physics_transform::PhysicsTransformConfig {
                 propagate_before_physics: false,
-                transform_to_position: false,
                 ..Default::default()
-            })
-            .add_systems(
-                bevy::app::FixedPostUpdate,
-                crate::physics_sync::moved_transforms_to_position.in_set(
-                    avian3d::physics_transform::PhysicsTransformSystems::TransformToPosition,
-                ),
-            );
+            });
+            crate::physics_sync::replace_avian_walk(app);
         }
         // `WOW_PHYS_HZ=<hz>`: the fixed loop's rate, a measurement lever and never a setting (at
         // 8 Hz streamed colliders reach the spatial trees up to 125 ms late).
