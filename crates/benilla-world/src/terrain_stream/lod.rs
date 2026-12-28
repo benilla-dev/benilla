@@ -9,12 +9,12 @@
 //! mesh, as the reference keeps a chunk's buffers while its key at `+0xbc` holds. The draw only:
 //! collision, `height_at` and the pick read the decoded chunks, never these triangles.
 //!
-//! Deviation: the reference rebuilds a changed chunk's indices the frame it draws; at most
-//! [`REBUILDS_PER_FRAME`] cells rebuild a frame here, the nearest first, because a cell rebuild
-//! uploads its vertices too, and a far cell may draw its old level for a few frames after a turn.
+//! Every drawn cell whose keys moved rebuilds in the same frame, so two cells never meet at
+//! different frames' levels. Deviation: the reference picks a chunk's level as it draws it
+//! (`0x6afad0`), but a cell coming into view draws the level it last had for one frame here,
+//! because the pass reads the frame before's visibility.
 
 use std::ops::RangeInclusive;
-use std::sync::Arc;
 
 use benilla_assets::coords::wow_to_bevy;
 use benilla_assets::{chunks_to_mesh_lod, AdtTile};
@@ -25,9 +25,6 @@ use bevy::prelude::*;
 use super::furnish::CELL_SPAN;
 use super::{TerrainCell, TerrainStreamer};
 use crate::view::WorldCamera;
-
-/// Cells rebuilt per frame at most.
-const REBUILDS_PER_FRAME: usize = 4;
 
 /// Frames the pass still runs after its inputs last moved: the cells' visibility it reads is the
 /// frame before's.
@@ -72,7 +69,7 @@ impl TerrainLod {
 
     /// The level of a chunk whose sphere's nearest view depth is `depth`: the far one strictly past
     /// `lodDist` while `lod` is on (`0x6afb06` to `0x6afb30`).
-    fn level(self, depth: f32) -> u8 {
+    pub(crate) fn level(self, depth: f32) -> u8 {
         if self.on && depth > self.dist {
             CHUNK_LEVEL_FAR
         } else {
@@ -82,7 +79,7 @@ impl TerrainLod {
 }
 
 /// Each chunk's bounding sphere in Bevy space, `None` for a chunk with no vertices.
-type Spheres = Arc<[Option<(Vec3, f32)>]>;
+type Spheres = Vec<Option<(Vec3, f32)>>;
 
 /// What the levels follow: the eye, the view direction, the switch, and the tiles and cells up.
 type Inputs = (Vec3, Vec3, TerrainLod, usize, usize);
@@ -186,12 +183,8 @@ fn cell_lists<'a>(adt: &'a AdtTile, cell: &TerrainCell, keys: &[u32; 16]) -> Vec
 
 type CellPart<'a> = (&'a ChunkMesh, &'a benilla_assets::ChunkShading, Vec<u32>);
 
-/// A cell whose keys moved: its nearest chunk's distance, the entity, the cell, its mesh and the
-/// keys to build.
-type Due = (f32, Entity, TerrainCell, AssetId<Mesh>, [u32; 16]);
-
 /// Keys every furnished cell's chunks from this frame's levels and rebuilds the drawn cells whose
-/// keys moved, nearest first. A cell out of view waits until it is seen again, as the reference
+/// keys moved. A cell out of view waits until it is seen again, as the reference
 /// touches only the chunks it draws. The mesh is replaced under its own handle.
 pub(super) fn update_terrain_lod(
     lod: Res<TerrainLod>,
@@ -226,7 +219,7 @@ pub(super) fn update_terrain_lod(
 
     // The frame's level of every resident chunk, by its sphere's view depth.
     let mut levels: HashMap<(i32, i32), [u8; 256]> = HashMap::default();
-    let mut resident: HashMap<(i32, i32), (&AdtTile, Spheres)> = HashMap::default();
+    let mut resident: HashMap<(i32, i32), &AdtTile> = HashMap::default();
     let mut live = Vec::new();
     for (key, handle) in streamer.rooted_tiles() {
         let Some(adt) = tiles.get(handle) else {
@@ -236,8 +229,7 @@ pub(super) fn update_terrain_lod(
         let spheres = state
             .spheres
             .entry(handle.id())
-            .or_insert_with(|| spheres_of(adt))
-            .clone();
+            .or_insert_with(|| spheres_of(adt));
         let mut lv = [CHUNK_LEVEL_NEAR; 256];
         for (l, s) in lv.iter_mut().zip(spheres.iter()) {
             if let Some((center, radius)) = s {
@@ -245,12 +237,11 @@ pub(super) fn update_terrain_lod(
             }
         }
         levels.insert(key, lv);
-        resident.insert(key, (adt, spheres));
+        resident.insert(key, adt);
     }
     state.spheres.retain(|id, _| live.contains(id));
     state.built.retain(|e, _| cells.contains(*e));
 
-    let mut due: Vec<Due> = Vec::new();
     for (entity, cell, mesh, seen) in &cells {
         if !seen.get() {
             continue;
@@ -262,32 +253,18 @@ pub(super) fn update_terrain_lod(
         if built == keys {
             continue;
         }
-        let Some((_, spheres)) = resident.get(&cell.tile) else {
+        let Some(adt) = resident.get(&cell.tile) else {
             continue;
         };
-        let near = cell_chunks(cell)
-            .filter_map(|i| *spheres.get(i)?)
-            .map(|(c, r)| (c.distance(eye) - r).max(0.0))
-            .fold(f32::INFINITY, f32::min);
-        due.push((near, entity, *cell, mesh.id(), keys));
-    }
-    if due.len() > REBUILDS_PER_FRAME {
-        state.settle = SETTLE_FRAMES;
-    }
-    due.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-    for (_, entity, cell, mesh_id, keys) in due.into_iter().take(REBUILDS_PER_FRAME) {
-        let Some((adt, _)) = resident.get(&cell.tile) else {
-            continue;
-        };
-        let lists = cell_lists(adt, &cell, &keys);
+        let lists = cell_lists(adt, cell, &keys);
         let parts: Vec<_> = lists
             .iter()
             .map(|(c, s, i)| (*c, *s, i.as_slice()))
             .collect();
         state.built.insert(entity, keys);
-        if let Some(mesh) = chunks_to_mesh_lod(&parts) {
+        if let Some(built) = chunks_to_mesh_lod(&parts) {
             // The cell holds its handle, so the id is live.
-            let _ = meshes.insert(mesh_id, mesh);
+            let _ = meshes.insert(mesh.id(), built);
         }
     }
 }

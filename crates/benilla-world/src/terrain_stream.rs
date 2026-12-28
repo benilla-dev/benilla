@@ -668,7 +668,8 @@ impl Plugin for TerrainPlugin {
                     spawn_streamed_tiles,
                     attach_inner_colliders,
                     furnish_tile_cells,
-                    lod::update_terrain_lod,
+                    // By this frame's view, as the reference's chunk pass.
+                    lod::update_terrain_lod.after(crate::view::CameraPoseSet),
                     spawn_loaded_placements,
                     flush_hull_welds,
                     flush_static_merge,
@@ -719,6 +720,7 @@ impl Plugin for TerrainPlugin {
                 Update,
                 rescatter_clutter
                     .in_set(WorldStage::Stream)
+                    .after(lod::update_terrain_lod)
                     .before(publish_terrain_residency),
             )
             .add_systems(
