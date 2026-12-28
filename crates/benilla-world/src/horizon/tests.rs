@@ -471,6 +471,23 @@ fn a_ridge_drawn_in_one_window_hides_nothing_in_the_next() {
     assert_eq!(through(2), (false, 1));
 }
 
+/// Through a doorway only the terrain past it occludes (`0x6811a9`): a ridge short of the portal's
+/// reach raises no horizon in its window.
+#[test]
+fn a_ridge_short_of_the_doorway_hides_nothing_through_it() {
+    let (mut app, _) = ridge_app(true);
+    app.insert_resource(ExteriorWindows::Windows(vec![[-1.0, -1.0, 1.0, 1.0]]));
+    let mut hides = |reach: f32| {
+        app.insert_resource(ExteriorWindowReach(vec![reach]));
+        app.update();
+        let h = app.world().resource::<Horizon>();
+        assert!(h.active());
+        h.hides_sphere(BEHIND_THE_RIDGE, 2.0)
+    };
+    assert!(hides(0.0), "a doorway at the eye");
+    assert!(!hides(250.0), "one past the ridge");
+}
+
 /// The camera's own building is filed in no band (`0x6817c6`): nothing in it is hidden, from the
 /// frame the claim lands.
 #[test]
