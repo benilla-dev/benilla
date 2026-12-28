@@ -88,6 +88,10 @@ const ZONE_FADE_SECS: f32 = 0.7;
 /// about half a yard a frame, and 16 over a half-second hitch.
 const ZONE_FADE_TELEPORT_YD: f32 = 60.0;
 
+/// How far from the body an eye still orbits it, yards: the longest camera boom is 50. Past it the
+/// view is elsewhere, on a cinematic's flight or a far-sight subject.
+const ORBIT_REACH_YD: f32 = 60.0;
+
 /// `$WOW_LIGHT_REFERENCE=1` restores the reference's light: sampled at the eye, with no ease.
 fn reference_light() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -136,6 +140,14 @@ impl ZoneFade {
         };
         self.shown = Some((next, pos, cut));
         next
+    }
+}
+
+/// Where the zone blend samples: the body while the eye orbits it, else the eye.
+fn light_point(body: Option<Vec3>, eye: Option<Vec3>) -> Option<Vec3> {
+    match (body, eye) {
+        (Some(body), Some(eye)) if body.distance(eye) > ORBIT_REACH_YD => Some(eye),
+        (body, eye) => body.or(eye),
     }
 }
 
@@ -277,13 +289,11 @@ pub(super) fn update_time_lighting(
     // Deviation: the area-light blend samples the player's body, because the camera's orbit would
     // otherwise recolour the world at a sphere's border with the player standing still. The
     // reference samples the eye (`0x6d2d00` reads `DNState+0x18`, stamped from the camera eye at
-    // `0x482ea0`), which still stands in with no body; the spawn point, until a camera exists.
+    // `0x482ea0`), which still stands in with no body, and in a view away from it
+    // ([`light_point`]); the spawn point, until a camera exists.
     let body = viewer.at.filter(|_| !reference_light());
-    let wow_pos = match (body, cam.single()) {
-        (Some(at), _) => bevy_to_wow(at),
-        (None, Ok(t)) => bevy_to_wow(t.translation()),
-        (None, Err(_)) => [SPAWN_XY.0, SPAWN_XY.1, 83.5],
-    };
+    let eye = cam.single().ok().map(GlobalTransform::translation);
+    let wow_pos = light_point(body, eye).map_or([SPAWN_XY.0, SPAWN_XY.1, 83.5], bevy_to_wow);
     // The map must be the current continent: `Light.dbc` spheres are filtered by continent, and
     // the wrong map falls back to the other continent's global light.
     let map = current_map.as_ref().map_or(0, |m| m.0);
@@ -471,8 +481,9 @@ pub(super) fn apply_sky_backdrop(
 
 #[cfg(test)]
 mod zone_fade_tests {
-    use super::{ZoneCut, ZoneFade};
+    use super::{light_point, ZoneCut, ZoneFade};
     use benilla_formats::{Atmosphere, Submersion};
+    use bevy::math::Vec3;
 
     const DRY: ZoneCut = ZoneCut {
         map: 0,
@@ -494,6 +505,20 @@ mod zone_fade_tests {
         let mut fade = ZoneFade::default();
         assert_eq!(fade.step(fog(0.0), HERE, DRY, false, DT).fog_color[0], 0.0);
         fade
+    }
+
+    /// A Tauren intro opens 1741 yd from the body, and Mind Vision looks out of another unit: the
+    /// light is that place's, not the body's.
+    #[test]
+    fn a_view_away_from_the_body_is_lit_where_it_is() {
+        let body = Vec3::new(10.0, 20.0, 30.0);
+        let orbit = body + Vec3::new(0.0, 30.0, 40.0);
+        let away = body + Vec3::new(0.0, 0.0, 1741.0);
+        assert_eq!(light_point(Some(body), Some(orbit)), Some(body));
+        assert_eq!(light_point(Some(body), Some(away)), Some(away));
+        assert_eq!(light_point(None, Some(away)), Some(away));
+        assert_eq!(light_point(Some(body), None), Some(body));
+        assert_eq!(light_point(None, None), None);
     }
 
     #[test]
