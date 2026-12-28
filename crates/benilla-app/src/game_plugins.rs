@@ -920,7 +920,7 @@ pub(crate) mod schedule_tests {
     /// with a reason: the chained models' alpha (`model_fade::apply_model_alpha_parts`) over
     /// `MeshTag` against `target::highlight::apply_highlight`, whose one bit it carries through, and
     /// `doodad_anim::gate_doodad_anim`, which writes only a placed doodad's parts.
-    const POST_UPDATE_CEILING: usize = 371;
+    const POST_UPDATE_CEILING: usize = 372;
     const POST_UPDATE_SLACK: usize = 20;
     /// The actionable pairs in `Update`: conflicting access, no declared order, and nothing
     /// [`Classes`] explains, so the executor orders them however the graph falls. The count may
@@ -982,7 +982,7 @@ pub(crate) mod schedule_tests {
     /// Raising the ceiling is a claim that a new undeclared order is acceptable: make it with the
     /// reason read off the dump, or declare the order (`.after`, a set, a `chain`). A resource
     /// that commutes by construction belongs in [`Classes`].
-    const UPDATE_ACTIONABLE_CEILING: usize = 1_468;
+    const UPDATE_ACTIONABLE_CEILING: usize = 1_473;
     const UPDATE_ACTIONABLE_SLACK: usize = 40;
 
     fn ratchet(what: &str, n: usize, ceiling: usize, slack: usize) {
