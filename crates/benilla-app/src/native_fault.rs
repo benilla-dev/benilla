@@ -4,7 +4,7 @@
 //!
 //! [`install`] puts a vectored exception handler ahead of every other one. The faulting thread may
 //! hold the heap or have no stack left, so the handler only fills a slot in [`FAULTS`], wakes the
-//! reporter thread, which allocates and writes in its place, waits for it at most [`WAIT_MS`], and
+//! reporter thread, which allocates and writes in its place, waits for it at most [`WAIT`], and
 //! passes the fault on. It sees a fault before any code that would handle it, so one in the record
 //! need not have done harm.
 
@@ -39,7 +39,7 @@ const REPORTS: usize = 4;
 const KEPT: usize = 8;
 
 /// The longest a faulting thread waits for its report: it may hold a lock the reporter needs.
-const WAIT_MS: u32 = 2_000;
+const WAIT: Duration = Duration::from_secs(2);
 
 /// One fault, as the handler saw it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -204,14 +204,19 @@ unsafe extern "system" fn on_exception(info: *mut EXCEPTION_POINTERS) -> i32 {
     }
     reporter.handle.unpark();
     if n < REPORTS {
-        let mut waited = 0;
-        while REPORTED.load(Ordering::SeqCst) <= n && waited < WAIT_MS {
-            // SAFETY: only blocks this thread.
-            unsafe { Sleep(1) };
-            waited += 1;
-        }
+        wait_until(|| REPORTED.load(Ordering::SeqCst) > n, WAIT);
     }
     EXCEPTION_CONTINUE_SEARCH
+}
+
+/// Blocks this thread until `done`, at most about `limit`. The clock decides, not a count of
+/// sleeps: a `Sleep(1)` lasts a whole timer tick, about 15.6 ms by default on Windows.
+fn wait_until(done: impl Fn() -> bool, limit: Duration) {
+    let from = Instant::now();
+    while !done() && from.elapsed() < limit {
+        // SAFETY: only blocks this thread.
+        unsafe { Sleep(1) };
+    }
 }
 
 impl Fault {
@@ -303,6 +308,18 @@ mod tests {
             RaiseException(code as u32, 0, 2, info.as_ptr());
         }
         RAISING.store(0, Ordering::SeqCst);
+    }
+
+    /// 200 one-tick sleeps would take about 3 s.
+    #[test]
+    fn a_report_that_never_comes_holds_the_thread_for_the_limit_alone() {
+        let from = Instant::now();
+        wait_until(|| false, Duration::from_millis(200));
+        let held = from.elapsed();
+        assert!(
+            (200..1_500).contains(&held.as_millis()),
+            "held for {held:?}"
+        );
     }
 
     /// One test for the whole contract, since the handler and its record are the process's.
